@@ -14,6 +14,15 @@ fn table_names(conn: &Connection) -> Vec<String> {
         .unwrap()
 }
 
+fn index_names(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let mut statement = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -702,12 +711,40 @@ fn fork_v42_database_gains_upstream_v39_v45_and_keeps_fork_backfills() {
 
     assert!(!has_column(&conn, "requests", "decode_status"), "前置条件：fork 旧库不应有 decode_status");
     assert!(!has_column(&conn, "logs", "routine"), "前置条件：fork 旧库不应有 routine");
+    // 上游 v39 的四列：fork 的 v39 是别的东西，这四条裸 ALTER 永远不会被跑到。
+    // v43 要用 is_stream 建局部索引 —— 缺列会让整个迁移失败、库打不开。
+    for column in ["is_stream", "reasoning_tokens", "decode_tokens", "decode_ms"] {
+        assert!(
+            !has_column(&conn, "requests", column),
+            "前置条件：fork 旧库不应有 requests.{column}"
+        );
+    }
+    assert!(
+        !has_column(&conn, "task_plugins", "source_info_json"),
+        "前置条件：fork 旧库不应有 task_plugins.source_info_json"
+    );
 
     migrate(&conn).unwrap();
     assert_eq!(version(&conn), SCHEMA_VERSION);
     // 上游 v39-v45 的新对象。
     assert!(has_column(&conn, "requests", "decode_status"));
     assert!(has_column(&conn, "logs", "routine"));
+    for column in ["is_stream", "reasoning_tokens", "decode_tokens", "decode_ms"] {
+        assert!(
+            has_column(&conn, "requests", column),
+            "v43 必须补齐上游 v39 的 requests.{column}"
+        );
+    }
+    assert!(
+        has_column(&conn, "task_plugins", "source_info_json"),
+        "v50 必须补齐上游 v42 的 task_plugins.source_info_json"
+    );
+    // v43 的局部索引真的建起来了（建它就是需要 is_stream 的原因）。
+    let indexes = index_names(&conn);
+    assert!(
+        indexes.iter().any(|name| name == "idx_requests_non_stream_ts"),
+        "v43 的非流式局部索引应建得出来"
+    );
     // fork 的既有补偿必须仍然齐全。
     assert!(has_column(&conn, "requests", "privacy_hits"));
     assert!(has_column(&conn, "requests", "client_protocol"));
@@ -720,5 +757,6 @@ fn fork_v42_database_gains_upstream_v39_v45_and_keeps_fork_backfills() {
     ensure_columns_34(&conn).unwrap();
     ensure_upstream_v33_v35(&conn).unwrap();
     ensure_upstream_v36_v38(&conn).unwrap();
+    ensure_upstream_v39_v42(&conn).unwrap();
     assert_eq!(table_names(&conn), tables);
 }
