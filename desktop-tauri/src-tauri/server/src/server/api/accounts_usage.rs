@@ -129,7 +129,8 @@ pub async fn accounts_usage_snapshot(state: &ServerState, query: &str) -> Respon
     // 上游新增的 resultsRev 短缓存判定同样放进 blocking 线程，避免把整份快照
     // 构造重新搬回 worker（fork 既有的慢请求修复）。
     let store = state.store().clone();
-    let expected_rev = expected_rev.map(str::to_string);
+    // `expected_rev` 已是 Option<String>，直接移进闭包即可；这里曾写成
+    // `.map(str::to_string)`，但那是给 Option<&str> 用的，String 上传参类型不匹配。
     let snapshot = tokio::task::spawn_blocking(move || {
         usage_query::snapshot_with_rev(&store, expected_rev.as_deref())
     })

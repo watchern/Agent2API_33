@@ -797,3 +797,39 @@ fn build_snapshot(store: &AccountStore) -> Value {
     payload
 }
 
+// ─── 快照结果缓存（2026-11-13） ───────────────────────────────
+//
+// 账号页同时有三条读：20 秒一轮的常规刷新、余额任务进行中每 800ms 一轮的
+// 状态轮询、以及签到/领取成功后的立即补查。旧实现每次请求都从头构造整份
+// 快照（账号公开形态 → 限制器投影 → 排序），其中 counter::refresh 每轮还要
+// 全量重扫 account_limiter_events。所有触库操作共用唯一一把 DB 连接锁，
+// 这些请求因此互相排队：trace 实测单条 6–14 秒，并把 /api/session、日志
+// 统计、健康检查一起堵在后面 —— 「账号中心刷新卡死」就是这个队列；前端读
+// 快照只有 5 秒时限，于是余额读数每次都被丢弃，界面自然一直显示不出来。
+//
+// TTL 1.5 秒只挡重复计算：覆盖 800ms 轮询的相邻两轮，账号变更与余额结果
+// 最多 1.5 秒后可见；任务状态变化（开始/完成/取消）显式调 invalidate_snapshot，
+// 用户点「查询余额」后下一轮立即拿到新结果。整份构造放在 Mutex 内完成，
+// 天然单飞：并发请求只有第一个在算，其余等它写回后直接取缓存，不会一起
+// 抢 DB 锁。持锁的是 blocking 线程（见 api::accounts_usage），不占 tokio worker。
+
+/// 快照结果的缓存时限。
+const SNAPSHOT_TTL: Duration = Duration::from_millis(1500);
+
+/// 缓存版本号：任务状态一变就 +1，迫使下一次快照重算。
+///
+/// 用原子而不是「加锁清空缓存」是为了避开锁顺序反转：build_snapshot 持缓存锁
+/// 时会调 jobs::states 取任务注册表锁，若失效方反过来持注册表锁再抢缓存锁，
+/// 两边就会互等。原子加法不拿任何锁，从根上消除这条死锁路径。
+static SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn snapshot_cache() -> &'static Mutex<Option<(Instant, u64, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 让下一次快照立即重算（余额任务开始 / 结束 / 取消时调用）。
+pub(crate) fn invalidate_snapshot() {
+    SNAPSHOT_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
