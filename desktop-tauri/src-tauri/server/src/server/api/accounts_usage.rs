@@ -48,13 +48,31 @@ pub fn start_usage(state: &ServerState, body: &Bytes) -> Response {
         Ok(value) => value,
         Err(response) => return response,
     };
+    let ids = match payload.get("ids") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) if items.len() <= 3000 => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(id) = item.as_str().filter(|value| !value.is_empty() && value.len() <= 512) else {
+                    return management_error(400, "余额查询参数无效");
+                };
+                list.push(id.to_string());
+            }
+            Some(list)
+        }
+        Some(_) => return management_error(400, "余额查询参数无效"),
+    };
     if !payload.is_object() || payload.get("id").is_some_and(|value| !value.is_null() && !value.is_string())
         || payload.get("replace").is_some_and(|value| !value.is_boolean()) {
         return management_error(400, "余额查询参数无效");
     }
     let id = payload.get("id").and_then(Value::as_str).filter(|value| !value.is_empty());
     let replace = payload.get("replace").and_then(Value::as_bool).unwrap_or(false);
-    match usage_query::start_queries(state.store(), id, replace) {
+    let result = match ids {
+        Some(ids) => usage_query::start_queries_for_ids(state.store(), &ids, replace),
+        None => usage_query::start_queries(state.store(), id, replace),
+    };
+    match result {
         Ok(report) => ok_json(report),
         Err(error) => management_error(error.status_code as i32, error.message),
     }
@@ -73,12 +91,20 @@ pub fn cancel_usage(body: &Bytes) -> Response {
 
 pub fn scoped_usage_snapshot(state: &ServerState, body: &Bytes) -> Response {
     #[derive(serde::Deserialize)]
-    struct Scope { ids: Vec<String> }
+    #[serde(rename_all = "camelCase")]
+    struct Scope {
+        ids: Vec<String>,
+        #[serde(default)]
+        results_rev: Option<String>,
+    }
     let scope = match serde_json::from_slice::<Scope>(body) {
         Ok(scope) if scope.ids.iter().all(|id| !id.is_empty() && id.len() <= 512) => scope,
         _ => return management_error(400, "余额快照账号范围无效"),
     };
-    crate::server::core::blocking::in_place(|| ok_json(super::accounts_usage_snapshot::snapshot(state.store(), &scope.ids)))
+    let expected_rev = scope.results_rev.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    crate::server::core::blocking::in_place(|| {
+        ok_json(super::accounts_usage_snapshot::snapshot(state.store(), &scope.ids, expected_rev))
+    })
 }
 
 /// GET /api/accounts/usage/snapshot：历史读数与当前任务状态分别返回。
@@ -86,20 +112,28 @@ pub fn scoped_usage_snapshot(state: &ServerState, body: &Bytes) -> Response {
 /// `?ids=` 是上游新增的**账号范围**参数（JSON 数组字符串）：只投影这些账号的
 /// 读数，用于账号页只看当前分页的读数，不必拉全量。
 pub async fn accounts_usage_snapshot(state: &ServerState, query: &str) -> Response {
+    let expected_rev = query_param(query, "resultsRev").filter(|value| !value.is_empty());
     if let Some(ids) = query_param(query, "ids") {
         let ids = match serde_json::from_str::<Vec<String>>(&ids) {
             Ok(ids) if ids.len() <= 3000 && ids.iter().all(|id| id.len() <= 512) => ids,
             _ => return management_error(400, "余额快照账号范围无效"),
         };
-        return crate::server::core::blocking::in_place(|| ok_json(super::accounts_usage_snapshot::snapshot(state.store(), &ids)));
+        return crate::server::core::blocking::in_place(|| {
+            ok_json(super::accounts_usage_snapshot::snapshot(state.store(), &ids, expected_rev.as_deref()))
+        });
     }
     // 快照构造整条是同步的（账号公开形态 → 限制器投影 → 排序）。旧实现直接
     // 跑在 axum 的 tokio worker 上：一条 6–14 秒的慢请求就占住一个 worker，
     // 几条并发足以让整个管理面板（含 /api/session）停摆。移到 blocking 线程池，
     // worker 只负责等结果；配合 usage_query 的短缓存，多数请求只取一份现成 JSON。
+    // 上游新增的 resultsRev 短缓存判定同样放进 blocking 线程，避免把整份快照
+    // 构造重新搬回 worker（fork 既有的慢请求修复）。
     let store = state.store().clone();
-    let snapshot = tokio::task::spawn_blocking(move || usage_query::snapshot(&store))
-        .await
-        .unwrap_or_else(|_| json!({ "at": 0, "results": [], "queries": [], "skipped": 0 }));
+    let expected_rev = expected_rev.map(str::to_string);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        usage_query::snapshot_with_rev(&store, expected_rev.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "at": 0, "results": [], "queries": [], "skipped": 0 }));
     ok_json(snapshot)
 }

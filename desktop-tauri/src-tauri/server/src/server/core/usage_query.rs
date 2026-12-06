@@ -26,6 +26,9 @@ mod query;
 mod recovery;
 mod queue;
 mod run;
+pub(crate) mod schedule;
+
+pub(crate) use schedule::note_account_activity;
 
 use query::UsageFailure;
 
@@ -157,10 +160,41 @@ pub fn resolve_batch_targets(
     Ok((targets, skipped))
 }
 
+pub(crate) fn is_verification_required(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("usage_verification_required" | "antigravity_verification_required" | "antigravity_account_action")
+    )
+}
+
+pub(crate) fn is_usage_notice_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "usage_not_configured"
+                | "usage_unavailable"
+                | "account_origin_authorization_required"
+                | "account_origin_proxy_unsupported"
+                | "antigravity_eligibility"
+                | "antigravity_scope_relogin"
+        )
+    )
+}
+
 fn no_usage_retry(code: Option<&str>) -> bool {
-    recovery::requires_action(code) || code.is_some_and(|code| matches!(code,
-        "usage_not_configured" | "account_proxy_unavailable" | "refresh_token_expired" | "credential_refresh_unavailable" | "plugin_busy")
-        || code.starts_with("cline_refresh_"))
+    recovery::requires_action(code)
+        || is_verification_required(code)
+        || is_usage_notice_code(code)
+        || code.is_some_and(|code| {
+            matches!(
+                code,
+                "account_proxy_unavailable"
+                    | "refresh_token_expired"
+                    | "credential_refresh_unavailable"
+                    | "plugin_busy"
+                    | "antigravity_service_restricted"
+            ) || code.starts_with("cline_refresh_")
+        })
 }
 
 /// 查询一个账号的余额 / 积分（**按账号所属 provider 分流到适配器**）。
@@ -333,7 +367,7 @@ pub(crate) fn refresh_after_balance_error(store: &AccountStore, account_id: &str
     }
     let store = store.clone();
     crate::spawn_task(async move {
-        let _ = run::start(&store, &account, false);
+        let _ = run::start(&store, &account, false, false);
     });
 }
 
@@ -341,7 +375,44 @@ pub fn start_queries(store: &AccountStore, id: Option<&str>, replace: bool) -> R
     let single = id.filter(|value| !value.is_empty());
     let (targets, skipped) = resolve_batch_targets(store, None, single)?;
     let targets: Vec<_> = targets.iter().filter(|account| single.is_some() || supports_usage(account)).collect();
-    let queries: Vec<Value> = targets.iter().filter_map(|account| run::start(store, account, replace).map(|job| job.state())).collect();
+    let queries: Vec<Value> = targets.iter().filter_map(|account| run::start(store, account, replace, true).map(|job| job.state())).collect();
+    if queries.len() != targets.len() {
+        return Err(TargetError { message: "部分余额查询未能启动，请检查账号与数据库状态".to_string(), status_code: 503 });
+    }
+    Ok(json!({ "queries": queries, "skipped": skipped }))
+}
+
+pub fn start_queries_for_ids(store: &AccountStore, ids: &[String], replace: bool) -> Result<Value, TargetError> {
+    let mut seen = std::collections::HashSet::new();
+    let ordered: Vec<&str> = ids.iter().map(String::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).collect();
+    if ordered.is_empty() {
+        return Ok(json!({ "queries": [], "skipped": 0 }));
+    }
+    let snapshot = store.list_accounts();
+    let accounts: Vec<Value> = snapshot
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let by_id: std::collections::HashMap<&str, &Value> = accounts
+        .iter()
+        .filter_map(|account| account.get("id").and_then(Value::as_str).map(|id| (id, account)))
+        .collect();
+    let mut targets = Vec::new();
+    let mut skipped = 0usize;
+    for id in ordered {
+        let Some(account) = by_id.get(id).copied() else {
+            skipped += 1;
+            continue;
+        };
+        let available = account.get("available").and_then(Value::as_bool).unwrap_or(true);
+        if available && supports_usage(account) {
+            targets.push(account);
+        } else {
+            skipped += 1;
+        }
+    }
+    let queries: Vec<Value> = targets.iter().filter_map(|account| run::start(store, account, replace, true).map(|job| job.state())).collect();
     if queries.len() != targets.len() {
         return Err(TargetError { message: "部分余额查询未能启动，请检查账号与数据库状态".to_string(), status_code: 503 });
     }
@@ -354,7 +425,7 @@ pub async fn query_all(store: &AccountStore, id: Option<&str>) -> Result<Value, 
     let single = id.filter(|value| !value.is_empty());
     let (targets, skipped) = resolve_batch_targets(store, None, single)?;
     let queries: Vec<_> = targets.iter().filter(|account| single.is_some() || supports_usage(account))
-        .filter_map(|account| run::start(store, account, false)).map(jobs::wait).collect();
+        .filter_map(|account| run::start(store, account, false, true)).map(jobs::wait).collect();
     let results = futures::future::join_all(queries).await;
     invalidate_snapshot();
     Ok(json!({ "results": results, "skipped": skipped }))
@@ -501,11 +572,14 @@ async fn sweep_due(store: &AccountStore) {
         }
     }
     // 距上次自动查询不足一个间隔：这一轮只做 Token 记账，不发起查询
+    // （用户指定的 10 分钟串行节奏；上游新增的 select_due 负责挑谁到期，
+    //  这里的全局闸门继续保证一轮最多启动一个，避免 N 个账号齐打上游）。
     let last = LAST_SWEEP_START.load(std::sync::atomic::Ordering::Relaxed);
     if last > 0 && now.saturating_sub(last) < SWEEP_GAP_MS as i64 {
         return;
     }
-    let mut due: Vec<(Value, i64)> = match resolve_batch_targets(store, None, None) {
+    let records = usage_records::cached_snapshot();
+    let candidates: Vec<(Value, i64, i64)> = match resolve_batch_targets(store, None, None) {
         Ok((targets, _skipped)) => targets,
         Err(_) => return, // 目标集合解析失败（库不可用等）：这一轮什么都不做
     }
@@ -518,15 +592,16 @@ async fn sweep_due(store: &AccountStore) {
         let interval = usage_records::query_interval_of(&account)?;
         let id = account.get("id").and_then(Value::as_str)?;
         if recovery::waiting_for_change(store, id) { return None; }
-        let due_at = usage_records::load(id).last_attempt_at + interval * 1000;
-        (due_at <= now).then_some((account, due_at))
+        let last_attempt_at = records.get(id).map(|record| record.last_attempt_at).unwrap_or(0);
+        Some((account, interval, last_attempt_at))
     })
     .collect();
+    let due = schedule::select_due(candidates, now);
     if due.is_empty() {
         return;
     }
-    // 最久没查过的先轮到；平局（刚导入的一批）按目标集合原顺序稳定排序
-    due.sort_by_key(|(account, due_at)| (*due_at, account.get("id").and_then(Value::as_str).unwrap_or("").to_string()));
+    // 上游的 select_due 已按「刚调用过优先 / 最久未刷顺序」与同出口错峰挑好队形，
+    // fork 的串行节奏在这里取队首一个，其余留给下一个 10 分钟窗口。
     if tick_started.elapsed().as_millis() > 500 {
         crate::server::logging::console(
             "[Usage]",
@@ -540,9 +615,9 @@ async fn sweep_due(store: &AccountStore) {
             ),
         );
     }
-    let (account, _) = &due[0];
+    let account = &due[0];
     LAST_SWEEP_START.store(now, std::sync::atomic::Ordering::Relaxed);
-    run::start(store, account, false);
+    run::start(store, account, false, false);
 }
 
 // ─── 快照（前端 20 秒轮询的读点）─────────────────────────────
@@ -568,45 +643,63 @@ async fn sweep_due(store: &AccountStore) {
 ///
 /// 访客没有积分体系（见 `supports_usage` 的说明），其历史失败记录也不返回。
 pub fn snapshot(store: &AccountStore) -> Value {
+    snapshot_with_rev(store, None)
+}
+
+/// 上游 `resultsRev` 与 fork 快照缓存的合并口径：
+/// 缓存里**永远存完整结果**（不带 expected rev 的那一版），命中后按调用方给的
+/// rev 现场裁掉 `results`。这样既保留 1.5 秒单飞缓存（并发请求不再抢唯一 DB
+/// 连接），也不会因为「第一个调用方带了 rev」把后续调用方的结果一起裁掉。
+pub fn snapshot_with_rev(store: &AccountStore, expected_results_rev: Option<&str>) -> Value {
     let epoch = SNAPSHOT_EPOCH.load(Ordering::Relaxed);
     let mut cache = snapshot_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, cached_epoch, value)) = cache.as_ref() {
-        if at.elapsed() < SNAPSHOT_TTL && *cached_epoch == epoch {
-            return value.clone();
+    let value = match cache.as_ref() {
+        Some((at, cached_epoch, cached)) if at.elapsed() < SNAPSHOT_TTL && *cached_epoch == epoch => cached.clone(),
+        _ => {
+            let built = build_snapshot(store);
+            *cache = Some((Instant::now(), epoch, built.clone()));
+            built
+        }
+    };
+    drop(cache);
+    let expected = expected_results_rev.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(expected) = expected {
+        if value.get("resultsRev").and_then(Value::as_str) == Some(expected) {
+            let mut trimmed = value;
+            if let Some(object) = trimmed.as_object_mut() {
+                object.remove("results");
+                object.insert("resultsUnchanged".to_string(), Value::Bool(true));
+            }
+            return trimmed;
         }
     }
-    let value = build_snapshot(store);
-    *cache = Some((Instant::now(), epoch, value.clone()));
     value
 }
 
 fn build_snapshot(store: &AccountStore) -> Value {
-    // 剖析插桩（2026-11-12 加，2026-11-13 修正）：壳侧实测每条 6-10 秒。
-    // 五段计时把墙钟钉到具体调用；排序原先写在 json! 里、落在计时点之后，
-    // 那段耗时被算进「总计 - 限制器」的差额里，容易误读，现提到计时点之前。
+    // 剖析插桩：五段计时把墙钟钉到具体调用；排序写在 json! 之前，
+    // 否则那段耗时落进「总计 - 限制器」的差额，日志看起来对不上总耗时。
     let started = Instant::now();
     let queries = jobs::states(store);
     let jobs_at = started.elapsed();
-    let records = usage_records::load_all();
+    let records = usage_records::cached_snapshot();
     let records_at = started.elapsed();
-    let accounts = store.account_rows();
+    let cached = store.routing_snapshot();
     let accounts_at = started.elapsed();
-    let list = accounts.get("accounts").and_then(Value::as_array);
+    let mut sorted_accounts: Vec<Value> = cached.public_accounts.iter().map(|a| a.as_ref().clone()).collect();
+    sorted_accounts.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    let results_rev = crate::server::api::accounts_usage_snapshot::results_revision(&sorted_accounts, &records);
     let mut rows = Vec::new();
     let mut at = 0i64;
-    for (id, record) in &records {
-        let account = list.and_then(|list| {
-            list.iter().find(|account| {
-                account.get("id").and_then(Value::as_str) == Some(id.as_str())
-            })
-        });
-        let Some(account) = account else { continue };
+    for (id, record) in records.iter() {
+        let Some(account) = cached.public_by_id.get(id.as_str()) else { continue };
         if is_guest(account) {
             continue;
         }
         at = at.max(record.last_attempt_at);
         let name = account.get("name").cloned().unwrap_or(Value::Null);
         if let Some(error) = record.error.as_deref() {
+            let last_usage = record.usage.as_ref().map(usage_records::compact_for_snapshot);
             rows.push(json!({
                 "id": id,
                 "name": name,
@@ -615,7 +708,7 @@ fn build_snapshot(store: &AccountStore) -> Value {
                 "code": record.code,
                 "diagnostics": record.diagnostics,
                 "at": record.last_attempt_at,
-                "lastUsage": record.usage,
+                "lastUsage": last_usage,
                 "lastSuccessAt": record.last_success_at,
                 "requestId": record.query_request_id,
                 "stale": !record.query_config.is_empty() && account.get("usageConfigKey").and_then(Value::as_str) != Some(record.query_config.as_str()),
@@ -624,7 +717,7 @@ fn build_snapshot(store: &AccountStore) -> Value {
             rows.push(json!({
                 "id": id,
                 "name": name,
-                "usage": usage,
+                "usage": usage_records::compact_for_snapshot(usage),
                 "error": Value::Null,
                 "at": record.last_attempt_at,
                 "lastSuccessAt": record.last_success_at,
@@ -634,11 +727,14 @@ fn build_snapshot(store: &AccountStore) -> Value {
         }
     }
     // Token 限制器读数：按账号投影内存事实表（没有配 Token 规则的账号不出现，
-    // 前端按「没配规则」处理）。前端 20 秒轮询这份快照，读数的时效上限即轮询间隔
+    // 前端按「没配规则」处理）。前端 20 秒轮询这份快照，读数的时效上限即轮询间隔。
+    // 全量事实重算（counter::refresh）只在 sweeper 里按 60 秒节流跑，读路径
+    // 一律投影内存事实表 —— 旧实现每次快照全量扫 account_limiter_events，
+    // 在单连接互斥下把只读接口变成整网关的写锁持有者。
     let now = logging::now_ms();
     let facts = limiter::token_facts();
     let mut token_usage = serde_json::Map::new();
-    for account in list.into_iter().flatten() {
+    for account in &cached.public_accounts {
         let entries = limiter::token_usage_rows(account, &facts, now);
         if entries.is_empty() {
             continue;
@@ -647,41 +743,41 @@ fn build_snapshot(store: &AccountStore) -> Value {
             token_usage.insert(id.to_string(), Value::Array(entries));
         }
     }
-    // 全量事实重算（counter::refresh）只在 sweeper 里按 60 秒节流跑，读路径
-    // 一律投影内存事实表。旧实现每次快照都全量扫 account_limiter_events，
-    // 在「单连接互斥」下把一条只读接口变成整网关的写锁持有者。
     let source_facts = limiter::sources::facts();
     let counts = limiter::counter::facts();
     let mut limiter_states = serde_json::Map::new();
     let mut quota_sources = serde_json::Map::new();
     let mut limiter_models = serde_json::Map::new();
-    for account in list.into_iter().flatten() {
+    for account in &cached.public_accounts {
         let Some(id) = account.get("id").and_then(Value::as_str) else { continue };
         let provider = crate::server::core::routing::provider_of(account);
         quota_sources.insert(id.to_string(), limiter::sources::rows_for(account, &source_facts));
         limiter_states.insert(id.to_string(), limiter::types::json_of(&limiter::evaluate::states(account, &source_facts, &counts, now)));
         limiter_models.entry(provider.to_string()).or_insert_with(|| Value::Array(limiter::sources::account_models(provider)));
     }
-    let visible_accounts: Vec<Value> = list.into_iter().flatten()
+    let visible_accounts: Vec<Value> = cached.public_accounts.iter()
         .filter(|account| crate::server::core::account_store::store_view::account_visible(
             crate::server::core::routing::provider_of(account),
-        )).cloned().collect();
+        ))
+        .map(|account| account.as_ref().clone())
+        .collect();
     let visible_at = started.elapsed();
-    // 排序必须排在计时点之前：原先写在 json! 里，耗时落进了「总计 - 限制器」
-    // 的差额，四段日志看起来对不上总耗时。
     let sorting = crate::server::core::account_order::sorting(&visible_accounts, now);
     let sorted_at = started.elapsed();
-    let result = json!({
+    let mut payload = json!({
         "at": at,
         "queries": queries,
-        "results": rows,
         "skipped": 0,
         "tokenAt": now,
         "tokenUsage": token_usage,
+        "dailyBurn": crate::server::core::daily_credit_burn::snapshot_all(now),
+        "dailyBurnRev": crate::server::core::daily_credit_burn::revision(),
         "limiterStates": limiter_states,
         "quotaSources": quota_sources,
         "limiterModels": limiter_models,
         "sorting": sorting,
+        "resultsRev": results_rev,
+        "results": Value::Array(rows),
     });
     let total = started.elapsed();
     if total.as_millis() > 500 {
@@ -698,42 +794,6 @@ fn build_snapshot(store: &AccountStore) -> Value {
             ),
         );
     }
-    result
-}
-
-// ─── 快照结果缓存（2026-11-13） ───────────────────────────────
-//
-// 账号页同时有三条读：20 秒一轮的常规刷新、余额任务进行中每 800ms 一轮的
-// 状态轮询、以及签到/领取成功后的立即补查。旧实现每次请求都从头构造整份
-// 快照（账号公开形态 → 限制器投影 → 排序），其中 counter::refresh 每轮还要
-// 全量重扫 account_limiter_events。所有触库操作共用唯一一把 DB 连接锁，
-// 这些请求因此互相排队：trace 实测单条 6–14 秒，并把 /api/session、日志
-// 统计、健康检查一起堵在后面 —— 「账号中心刷新卡死」就是这个队列；前端读
-// 快照只有 5 秒时限，于是余额读数每次都被丢弃，界面自然一直显示不出来。
-//
-// TTL 1.5 秒只挡重复计算：覆盖 800ms 轮询的相邻两轮，账号变更与余额结果
-// 最多 1.5 秒后可见；任务状态变化（开始/完成/取消）显式调 invalidate_snapshot，
-// 用户点「查询余额」后下一轮立即拿到新结果。整份构造放在 Mutex 内完成，
-// 天然单飞：并发请求只有第一个在算，其余等它写回后直接取缓存，不会一起
-// 抢 DB 锁。持锁的是 blocking 线程（见 api::accounts_usage），不占 tokio worker。
-
-/// 快照结果的缓存时限。
-const SNAPSHOT_TTL: Duration = Duration::from_millis(1500);
-
-/// 缓存版本号：任务状态一变就 +1，迫使下一次快照重算。
-///
-/// 用原子而不是「加锁清空缓存」是为了避开锁顺序反转：build_snapshot 持缓存锁
-/// 时会调 jobs::states 取任务注册表锁，若失效方反过来持注册表锁再抢缓存锁，
-/// 两边就会互等。原子加法不拿任何锁，从根上消除这条死锁路径。
-static SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-fn snapshot_cache() -> &'static Mutex<Option<(Instant, u64, Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, u64, Value)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-/// 让下一次快照立即重算（余额任务开始 / 结束 / 取消时调用）。
-pub(crate) fn invalidate_snapshot() {
-    SNAPSHOT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    payload
 }
 

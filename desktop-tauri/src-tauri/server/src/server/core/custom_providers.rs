@@ -76,7 +76,7 @@ mod presets;
 /// 前置步骤（先有提供商，账号的外键才不悬空）。除此之外它不该被任何人触碰：
 /// 定义的手工增删改走 `create` / `update` / `remove`，不走导入。
 pub(crate) mod transfer;
-pub use bindings::{enrich_model, public_models};
+pub use bindings::{enrich_model, public_models, resolve as resolve_binding};
 
 use std::time::Duration;
 
@@ -111,9 +111,31 @@ pub const PROTOCOL_CHAT_COMPLETIONS: &str = "chat_completions";
 pub const PROTOCOL_RESPONSES: &str = "responses";
 /// 协议枚举：Anthropic Messages
 pub const PROTOCOL_ANTHROPIC: &str = "anthropic";
+/// 协议枚举：Google Gemini (`v1beta`)
+pub const PROTOCOL_GEMINI: &str = "gemini";
+/// 协议枚举：OpenAI Images（/v1/images/generations 与 /v1/images/edits）
+pub const PROTOCOL_IMAGES: &str = "images";
+/// 协议枚举：OpenAI Embeddings
+pub const PROTOCOL_EMBEDDINGS: &str = "embeddings";
+/// 协议枚举：Rerank（Cohere / Jina / SiliconFlow /v1/rerank）
+pub const PROTOCOL_RERANK: &str = "rerank";
+/// 协议枚举：OpenAI Decisions（/v1/decisions）
+pub const PROTOCOL_DECISIONS: &str = "decisions";
+/// 协议枚举：TypeSafe System One（/v1/systemone）
+pub const PROTOCOL_SYSTEMONE: &str = "systemone";
 
 /// 全部合法协议（校验用；顺序即错误文案与前端下拉的顺序）
-pub const PROTOCOLS: &[&str] = &[PROTOCOL_CHAT_COMPLETIONS, PROTOCOL_RESPONSES, PROTOCOL_ANTHROPIC];
+pub const PROTOCOLS: &[&str] = &[
+    PROTOCOL_CHAT_COMPLETIONS,
+    PROTOCOL_RESPONSES,
+    PROTOCOL_ANTHROPIC,
+    PROTOCOL_GEMINI,
+    PROTOCOL_IMAGES,
+    PROTOCOL_EMBEDDINGS,
+    PROTOCOL_RERANK,
+    PROTOCOL_DECISIONS,
+    PROTOCOL_SYSTEMONE,
+];
 
 /// 展示名长度上限（字符数；1~64 是契约）
 const MAX_NAME_CHARS: usize = 64;
@@ -180,11 +202,18 @@ pub const BALANCE_SCHEME_DEEPSEEK: &str = "deepseek";
 pub const BALANCE_SCHEME_OPENCODE: &str = "opencode";
 pub const BALANCE_SCHEME_SENSENOVA: &str = "sensenova";
 pub const BALANCE_SCHEME_ZHIPU: &str = "zhipu";
+/// 智谱国内站 **Coding 套餐**（`open.bigmodel.cn/api/coding/...` 或 `/api/anthropic`）：
+/// 走 `/api/monitor/usage/quota/limit`，直接用账号自己的 API Key 查询 5 小时 / 周
+/// Token 窗口与每月 MCP 工具次数，不需要浏览器控制台令牌。
+pub const BALANCE_SCHEME_ZHIPU_CODING: &str = "zhipu_coding";
 /// 智谱**国际站**（z.ai）：与国内站同一条账户报告接口、同一个信封，但
 /// 鉴权与币种都不同（API Key 铸 SIGN 签名 / 美元），因此是独立方案而不是
 /// `zhipu` 的一个参数 —— 方案决定「打哪里、用什么凭证」，凭证差异大到
 /// 界面的「查询设置」字段表都不一样（国内站要控制台令牌，国际站不用填）。
 pub const BALANCE_SCHEME_ZHIPU_ZAI: &str = "zhipu_zai";
+/// 智谱国际站（z.ai）**Coding 套餐**（`api.z.ai/api/anthropic` 或 `/api/coding/...`）：
+/// 走 `api.z.ai/api/monitor/usage/quota/limit`，直接用账号自己的 API Key 查询套餐余量。
+pub const BALANCE_SCHEME_ZHIPU_ZAI_CODING: &str = "zhipu_zai_coding";
 
 /// 全部合法方案（校验与读侧归一共用；顺序不影响行为）
 pub const BALANCE_SCHEMES: &[&str] = &[
@@ -194,7 +223,9 @@ pub const BALANCE_SCHEMES: &[&str] = &[
     BALANCE_SCHEME_OPENCODE,
     BALANCE_SCHEME_SENSENOVA,
     BALANCE_SCHEME_ZHIPU,
+    BALANCE_SCHEME_ZHIPU_CODING,
     BALANCE_SCHEME_ZHIPU_ZAI,
+    BALANCE_SCHEME_ZHIPU_ZAI_CODING,
 ];
 
 /// 拉取上游模型清单的总超时（毫秒）。清单接口是一次性的管理动作，
@@ -206,38 +237,36 @@ const FETCH_MODELS_TIMEOUT_MS: u64 = 15_000;
 /// 丢弃的判据只有一条：**不是带非空 id 的对象**。其余字段（name / protocol /
 /// baseUrl / enabled）缺失时按各自默认值补齐（见 `item_of`），不在这里丢弃 ——
 /// 「能列出来但编辑时才报缺字段」比「静默消失」好定位。
+pub(crate) fn parse_items_from_raw(raw: &Map<String, Value>) -> Vec<Value> {
+    let Some(items) = raw.get(KEY_CUSTOM_PROVIDERS).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut items: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let id = object.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(item_of(object))
+        })
+        .collect();
+    // 对外契约是「按 createdAt 升序」。存储里本来就应当是这个顺序（create 追加），
+    // 但手改配置/旧版本写入可能乱序，所以读取时**总是**重排一次 —— 稳定排序，
+    // 同一个 createdAt（毫秒相同）保持原有相对顺序。
+    items.sort_by_key(|item| {
+        item.get("createdAt").and_then(Value::as_i64).unwrap_or(0)
+    });
+    items
+}
+
+pub(crate) fn shared_list() -> std::sync::Arc<Vec<Value>> {
+    config::custom_providers_snapshot()
+}
+
 fn read_items() -> Vec<Value> {
-    // 热路径：每条账号投影都会走到这里（reading_key → get → read_items）。
-    // 旧实现 `config::current()` 会克隆整份 raw（含提示词全文几百行），14 条账号
-    // 就要克隆 14 次，正是 beta-4 实测「账号投影 reading_key 1173ms」的来源。
-    // 改用 `with_raw`：只在配置读锁内借出 raw 表、按需取一个键，**不克隆整份配置**。
-    // 闭包只做纯内存的取键/比较/拷值，不含 IO、不再获取其它锁（见 config::with_raw 约束）。
-    config::with_raw(|raw| {
-        let items = raw
-            .get(KEY_CUSTOM_PROVIDERS)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut items: Vec<Value> = items
-            .into_iter()
-            .filter_map(|item| {
-                let object = item.as_object()?;
-                let id = object.get("id").and_then(Value::as_str)?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                Some(item_of(object))
-            })
-            .collect();
-        // 对外契约是「按 createdAt 升序」。存储里本来就应当是这个顺序（create 追加），
-        // 但手改配置/旧版本写入可能乱序，所以读取时**总是**重排一次 —— 稳定排序，
-        // 同一个 createdAt（毫秒相同）保持原有相对顺序。
-        items.sort_by_key(|item| {
-            item.get("createdAt").and_then(Value::as_i64).unwrap_or(0)
-        });
-        items
-    })
-    .unwrap_or_default()
+    (*shared_list()).clone()
 }
 
 /// 一条存储条目 → 对外形态：补齐缺失的默认字段，**只有契约里的八个键**。
@@ -297,6 +326,7 @@ fn item_of(object: &Map<String, Value>) -> Value {
         "headers": headers_of(object.get("headers")),
         "anthropicToolType": tool_type_of(object.get("anthropicToolType")),
         "clientEmulation": client_emulation,
+        "stripAssistantReasoning": object.get("stripAssistantReasoning").and_then(Value::as_bool).unwrap_or(false),
         // 余额查询方案：**读侧也会按 baseUrl 兜底识别**（存量记录没有这个键，
         // 见 BALANCE_SCHEMES 的说明），所以这里给的不是原始值而是归一结果
         "balanceScheme": balance_scheme_of_record(object),
@@ -306,33 +336,85 @@ fn item_of(object: &Map<String, Value>) -> Value {
     item
 }
 
-/// 读侧归一：余额查询方案。优先用记录里的键（只认七个合法值），
-/// 缺键 / 值和 baseUrl 一样都是坏值时按 [`infer_balance_scheme`] 兜底。
+/// 读侧归一：余额查询方案。
 ///
-/// 认不出的值按「无方案」处理而不是报错：读取路径的职责是「能显示、能使用」，
-/// 手改坏的值丢掉即可（与 `client_emulation_of` 同一取向）—— 一条坏值不该让
-/// 整条提供商记录消失。
+/// - 记录里**显式写了 `balanceScheme` 键**（含显式空串 `""`）：完全尊重写入值；
+///   显式空串代表「不查余额」（手工自建 / 无余额模板 / 用户显式清除），**不再**
+///   按 baseUrl 兜底回填；认不出的坏值同样按无方案处理；
+/// - 只有**缺键或 null**（升级前落盘的旧记录）才按 [`infer_balance_scheme`] 兜底；
+/// - 智谱国内 / 国际站按最终 `baseUrl` 自动在「套餐余量」与「账户钱包」两档间对齐，
+///   让存量「GLM 中国 / GLM Coding」记录升级后无需重建即可直接切到套餐余量查询。
 fn balance_scheme_of_record(object: &Map<String, Value>) -> String {
-    let stored = object
-        .get("balanceScheme")
+    let base_url = object
+        .get("baseUrl")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|text| BALANCE_SCHEMES.iter().any(|scheme| *scheme == *text));
-    if let Some(scheme) = stored {
-        return scheme.to_string();
+        .unwrap_or("");
+    if let Some(raw) = object.get("balanceScheme") {
+        if !raw.is_null() {
+            let text = raw.as_str().map(str::trim).unwrap_or("");
+            if text.is_empty() {
+                return String::new();
+            }
+            return BALANCE_SCHEMES
+                .iter()
+                .find(|scheme| **scheme == text)
+                .map(|scheme| resolve_balance_scheme(scheme, base_url).to_string())
+                .unwrap_or_default();
+        }
     }
-    infer_balance_scheme(
-        object
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or(""),
-    )
-    .unwrap_or("")
-    .to_string()
+    infer_balance_scheme(base_url)
+        .unwrap_or("")
+        .to_string()
 }
 
-/// 按 baseUrl 兜底识别方案（**只认官方固定域名的那几家**）。
+fn url_path_lower(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let path = url::Url::parse(&candidate)
+        .map(|parsed| parsed.path().to_string())
+        .unwrap_or_default();
+    path.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// 是否为智谱（国内站 / 国际站）Coding 套餐推理端点（`/api/coding/...` 或 `/api/anthropic`）。
+pub fn is_zhipu_coding_base_url(base_url: &str) -> bool {
+    let path = url_path_lower(base_url);
+    path == "/api/coding"
+        || path.starts_with("/api/coding/")
+        || path == "/api/anthropic"
+        || path.starts_with("/api/anthropic/")
+}
+
+/// 是否为智谱标准按量付费端点（`/api/paas/...`）。
+fn is_zhipu_payg_base_url(base_url: &str) -> bool {
+    let path = url_path_lower(base_url);
+    path == "/api/paas" || path.starts_with("/api/paas/")
+}
+
+/// 按实际 `baseUrl` 对齐智谱余额方案（Coding 套餐端点走 `*_coding`，标准按量端点走钱包余额）。
+pub fn resolve_balance_scheme<'a>(scheme: &'a str, base_url: &str) -> &'a str {
+    match scheme {
+        BALANCE_SCHEME_ZHIPU if is_zhipu_coding_base_url(base_url) => BALANCE_SCHEME_ZHIPU_CODING,
+        BALANCE_SCHEME_ZHIPU_CODING if is_zhipu_payg_base_url(base_url) => BALANCE_SCHEME_ZHIPU,
+        BALANCE_SCHEME_ZHIPU_ZAI if is_zhipu_coding_base_url(base_url) => {
+            BALANCE_SCHEME_ZHIPU_ZAI_CODING
+        }
+        BALANCE_SCHEME_ZHIPU_ZAI_CODING if is_zhipu_payg_base_url(base_url) => {
+            BALANCE_SCHEME_ZHIPU_ZAI
+        }
+        other => other,
+    }
+}
+
+/// 按 baseUrl 兜底识别方案（**只认官方固定域名的那几家**，仅用于旧记录缺键时）。
 ///
 /// 判据是主机名后缀，不是整串相等：这些上游的推理路径各家填得不一样
 /// （`/v1` 有没有、coding 套餐与通用端点两条路），拿整串比会漏掉一半。
@@ -366,14 +448,21 @@ fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
     if matches("opencode.ai") {
         return Some(BALANCE_SCHEME_OPENCODE);
     }
-    // 智谱两站：国内站走 bigmodel.cn **控制台**的令牌，国际站（z.ai）用账号
-    // 的 API Key 铸 SIGN 签名（见 providers::custom::balance 的模块头）。
-    // 两站同一条账户报告接口，但鉴权与币种不同，因此是两个方案。
+    // 智谱两站：Coding 套餐端点（`/api/coding/...` 或 `/api/anthropic`）走套餐余量接口；
+    // 标准按量端点走账户钱包余额（国内站控制台令牌、国际站 API Key SIGN 签名）。
     if matches("bigmodel.cn") {
-        return Some(BALANCE_SCHEME_ZHIPU);
+        return Some(if is_zhipu_coding_base_url(base_url) {
+            BALANCE_SCHEME_ZHIPU_CODING
+        } else {
+            BALANCE_SCHEME_ZHIPU
+        });
     }
     if matches("z.ai") {
-        return Some(BALANCE_SCHEME_ZHIPU_ZAI);
+        return Some(if is_zhipu_coding_base_url(base_url) {
+            BALANCE_SCHEME_ZHIPU_ZAI_CODING
+        } else {
+            BALANCE_SCHEME_ZHIPU_ZAI
+        });
     }
     if matches("sensenova.cn") {
         return Some(BALANCE_SCHEME_SENSENOVA);
@@ -402,6 +491,20 @@ pub fn balance_scheme_of(provider_id: &str) -> Option<String> {
         (!scheme.is_empty()).then_some(scheme)
     })?;
     scheme
+}
+
+/// 某条自定义账号实际生效的余额查询方案（计入账号级 `baseUrl` 覆盖项）。
+pub fn balance_scheme_for_account(
+    provider_id: &str,
+    base_url_override: Option<&str>,
+) -> Option<String> {
+    let scheme = balance_scheme_of(provider_id)?;
+    let override_url = base_url_override.map(str::trim).unwrap_or("");
+    if override_url.is_empty() {
+        Some(scheme)
+    } else {
+        Some(resolve_balance_scheme(&scheme, override_url).to_string())
+    }
 }
 
 /// 读侧归一：urlSuffix。合法形态 = 空串（无特判）或 `?` 开头、无空白、
@@ -616,8 +719,8 @@ pub fn summary_json<F>(count: F) -> Vec<Value>
 where
     F: Fn(&str) -> usize,
 {
-    list()
-        .into_iter()
+    shared_list()
+        .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?;
             let label = item.get("name").and_then(Value::as_str).unwrap_or(id);
@@ -629,30 +732,20 @@ where
 /// 按 id 取一条；不存在返回 None。
 ///
 /// 热路径修正（beta-6）：旧实现 `read_items().into_iter().find(...)` 会先把
-/// **整份自定义提供商数组**（14 家，每家可能带长 model / mapping 列表）整体
-/// `.cloned()` 成 `Vec<Value>`，再只挑出 1 家 —— 等于为找 1 条付了 14 条的
-/// 克隆成本。账号投影里的 `reading_key` 每条账号都走一次 `get`，14 条账号就是
-/// 14 次整份克隆（beta-4 / beta-5 实测 `reading_key` 仍 ~1.1–1.6s 的真因；
-/// beta-5 的 `with_raw` 只去掉了 `RuntimeConfig` 提示词克隆，数组克隆原封不动）。
-///
-/// 新实现直接在 `config::with_raw` 读锁内**借**数组、`.iter().find()` 按 id
-/// 定位，**只 `item_of` 命中那 1 家**（与 `read_items` 同一归一口径，输出字节
-/// 一致），不再克隆其余 13 家。把「整份克隆 ×14」降到「单家克隆 ×14」。
+/// 旧实现整份克隆数组再挑 1 家，账号投影里每条账号都付一次全量克隆成本
+/// （beta-4 / beta-5 实测 `reading_key` ~1.1–1.6s 的真因）。现在配置侧在载入
+/// 与每次变更时维护一份已投影的 `Arc<Vec<Value>>` 共享快照，这里只按 id 查找
+/// 并克隆命中那 1 家，既保留了 fork 的「不为找 1 条克隆 14 条」修复，也不再
+/// 需要每次持配置读锁。
 pub fn get(id: &str) -> Option<Value> {
     let id = id.trim();
     if id.is_empty() {
         return None;
     }
-    config::with_raw(|raw| {
-        let items = raw
-            .get(KEY_CUSTOM_PROVIDERS)
-            .and_then(Value::as_array)?;
-        let object = items.iter().find(|item| {
-            item.get("id").and_then(Value::as_str) == Some(id)
-        })?;
-        Some(item_of(object.as_object()?))
-    })
-    .flatten()
+    shared_list()
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .cloned()
 }
 
 /// 这个 id 是不是**已注册的自定义提供商**。
@@ -666,31 +759,55 @@ pub fn get(id: &str) -> Option<Value> {
 /// 再决定走不走自定义通道）。
 pub fn is_custom_provider_id(id: &str) -> bool {
     let id = id.trim();
-    id.starts_with(ID_PREFIX) && get(id).is_some()
+    id.starts_with(ID_PREFIX)
+        && shared_list()
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_str) == Some(id))
 }
 
 /// 自定义提供商的展示名；不存在返回 None（调用方决定回退到什么）。
 pub fn label_of(id: &str) -> Option<String> {
-    get(id).and_then(|item| {
-        item.get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    shared_list()
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
 }
 
 /// 自定义提供商的协议；不存在返回 None。
 ///
 /// 下一阶段转发的分派依据（三选一的协议翻译）；本阶段供管理 API 与排查使用。
 pub fn protocol_of(id: &str) -> Option<String> {
-    get(id).and_then(|item| {
-        item.get("protocol")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    shared_list()
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|item| item.get("protocol").and_then(Value::as_str).map(str::to_string))
 }
 
-/// 针对已知多协议混合提供商（如 OpenCode Go），按模型 ID 推导默认推荐协议。
+/// 针对已知多协议混合提供商（如 OpenCode Go）及非对话专用模型命名，按模型 ID 推导默认推荐协议。
 pub fn infer_preset_model_protocol(provider: &Value, model_id: &str) -> Option<&'static str> {
+    let default_protocol = provider
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or(PROTOCOL_CHAT_COMPLETIONS);
+    if default_protocol != PROTOCOL_ANTHROPIC
+        && default_protocol != PROTOCOL_GEMINI
+        && default_protocol != PROTOCOL_IMAGES
+    {
+        if let Some(decision_proto) =
+            crate::server::core::providers::decisions::inferred_decision_protocol(provider, model_id)
+        {
+            return Some(decision_proto);
+        }
+    }
     let is_opencode_go = provider
         .get("presetKey")
         .and_then(Value::as_str)
@@ -699,23 +816,32 @@ pub fn infer_preset_model_protocol(provider: &Value, model_id: &str) -> Option<&
             .get("baseUrl")
             .and_then(Value::as_str)
             .is_some_and(is_opencode_go_endpoint);
-    if !is_opencode_go {
-        return None;
+    if is_opencode_go {
+        let trimmed = model_id.trim();
+        let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).to_ascii_lowercase();
+        if bare.starts_with("claude") {
+            return Some(PROTOCOL_ANTHROPIC);
+        } else if bare.starts_with("gpt-")
+            || bare.starts_with("o1")
+            || bare.starts_with("o3")
+            || bare.starts_with("o4")
+            || bare.starts_with("codex")
+        {
+            return Some(PROTOCOL_RESPONSES);
+        }
     }
-    let trimmed = model_id.trim();
-    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).to_ascii_lowercase();
-    if bare.starts_with("claude") {
-        Some(PROTOCOL_ANTHROPIC)
-    } else if bare.starts_with("gpt-")
-        || bare.starts_with("o1")
-        || bare.starts_with("o3")
-        || bare.starts_with("o4")
-        || bare.starts_with("codex")
+    if default_protocol != PROTOCOL_ANTHROPIC
+        && default_protocol != PROTOCOL_GEMINI
+        && default_protocol != PROTOCOL_IMAGES
     {
-        Some(PROTOCOL_RESPONSES)
-    } else {
-        None
+        if crate::server::core::providers::rerank::looks_like_rerank_model(model_id) {
+            return Some(PROTOCOL_RERANK);
+        }
+        if crate::server::core::providers::embeddings::looks_like_embedding_model(model_id) {
+            return Some(PROTOCOL_EMBEDDINGS);
+        }
     }
+    None
 }
 
 /// 解析某个自定义提供商在指定请求模型下的**实际生效协议**：
@@ -755,7 +881,14 @@ pub fn effective_protocol_of_provider(provider: &Value, requested_model: Option<
 
 /// 按提供商 ID 与请求模型解析实际生效协议；提供商不存在返回 None。
 pub fn effective_protocol_for(id: &str, requested_model: Option<&str>) -> Option<String> {
-    get(id).map(|provider| effective_protocol_of_provider(&provider, requested_model))
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    shared_list()
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .map(|provider| effective_protocol_of_provider(provider, requested_model))
 }
 
 /// 新建一个自定义提供商：`{name, protocol, baseUrl}` → 落盘后的完整条目。
@@ -777,6 +910,14 @@ pub fn create(payload: &Value) -> Result<Value, String> {
     )?;
     let preset_key = presets::validate(object.get("presetKey"))?;
     let id = new_provider_id()?;
+    let balance_scheme = {
+        let scheme = validate_balance_scheme(object.get("balanceScheme"))?;
+        if scheme.is_empty() {
+            String::new()
+        } else {
+            resolve_balance_scheme(&scheme, &base_url).to_string()
+        }
+    };
     let mut item = json!({
         "id": id,
         "name": name,
@@ -791,8 +932,9 @@ pub fn create(payload: &Value) -> Result<Value, String> {
         "headers": validate_headers(object.get("headers"))?,
         "anthropicToolType": validate_tool_type(object.get("anthropicToolType"))?,
         "clientEmulation": validate_client_emulation(object.get("clientEmulation"))?,
+        "stripAssistantReasoning": validate_strip_assistant_reasoning(object.get("stripAssistantReasoning"))?,
         // 余额查询方案（预置卡片提交，见 BALANCE_SCHEMES 的说明）
-        "balanceScheme": validate_balance_scheme(object.get("balanceScheme"))?,
+        "balanceScheme": balance_scheme,
     });
     presets::write_key(&mut item, preset_key);
     let mut items = read_items();
@@ -870,14 +1012,42 @@ pub fn update(id: &str, payload: &Value) -> Result<Value, String> {
             Value::String(validate_client_emulation(Some(value))?),
         );
     }
+    if let Some(value) = object.get("stripAssistantReasoning") {
+        merged.insert("stripAssistantReasoning".to_string(), Value::Bool(validate_strip_assistant_reasoning(Some(value))?));
+    }
     // 余额查询方案：与上面同一 patch 语义（带键才动）。编辑弹窗不发它 ——
     // 方案是「这一家是谁」的派生事实，用户改协议 / 改名不该顺手把它改掉；
-    // 要清掉它得显式传空串（存储层读侧认空 = 无方案）。
+    // 要清掉它得显式传空串（存储层读侧认空 = 无方案，不再按域名兜底）。
+    // 若本次修改了 baseUrl 且原本开着智谱方案，同步按新地址对齐套餐/钱包档。
     if let Some(value) = object.get("balanceScheme") {
-        merged.insert(
-            "balanceScheme".to_string(),
-            Value::String(validate_balance_scheme(Some(value))?),
-        );
+        let scheme = validate_balance_scheme(Some(value))?;
+        let current_base = merged
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let resolved = if scheme.is_empty() {
+            String::new()
+        } else {
+            resolve_balance_scheme(&scheme, current_base).to_string()
+        };
+        merged.insert("balanceScheme".to_string(), Value::String(resolved));
+    } else if object.get("baseUrl").is_some() {
+        let current_scheme = merged
+            .get("balanceScheme")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !current_scheme.is_empty() {
+            let current_base = merged
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            merged.insert(
+                "balanceScheme".to_string(),
+                Value::String(resolve_balance_scheme(&current_scheme, current_base).to_string()),
+            );
+        }
     }
     let updated = Value::Object(merged);
     items[index] = updated.clone();
@@ -1000,7 +1170,8 @@ pub fn set_models(id: &str, models: Value, mappings: Value) -> Result<Value, Gat
 pub fn carriers_of_model(name: &str) -> Vec<String> {
     let name = name.trim();
     if name.is_empty() { return Vec::new(); }
-    read_items().into_iter()
+    shared_list()
+        .iter()
         .filter(|provider| bindings::resolve(provider, name).is_some())
         .filter_map(|provider| provider.get("id").and_then(Value::as_str).map(str::to_string))
         .collect()
@@ -1082,7 +1253,9 @@ pub async fn fetch_upstream_models(
         return Err("该提供商没有配置 baseUrl，无法拉取模型清单".to_string());
     }
     let base = base_url.trim_end_matches('/');
-    let url = if protocol == PROTOCOL_ANTHROPIC && !base.ends_with("/v1") {
+    let url = if protocol == PROTOCOL_GEMINI {
+        crate::server::core::protocol::gemini::models_list_url(&base_url)
+    } else if protocol == PROTOCOL_ANTHROPIC && !base.ends_with("/v1") {
         format!("{base}/v1/models")
     } else {
         format!("{base}/models")
@@ -1104,7 +1277,9 @@ pub async fn fetch_upstream_models(
     // 等同凭证错误，与「这家不要凭证」的语义正好相反（见函数头的说明）
     let api_key = credential.api_key.trim();
     if !api_key.is_empty() {
-        builder = if protocol == PROTOCOL_ANTHROPIC {
+        builder = if protocol == PROTOCOL_GEMINI {
+            builder.header("x-goog-api-key", api_key)
+        } else if protocol == PROTOCOL_ANTHROPIC {
             builder
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01")
@@ -1166,22 +1341,26 @@ pub async fn fetch_upstream_models(
             format!("上游响应不是合法 JSON（请求地址：{url}）: {error}")
         }
     })?;
-    let ids = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_string)
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let ids = if protocol == PROTOCOL_GEMINI {
+        crate::server::core::protocol::gemini::parse_upstream_models(&payload)
+    } else {
+        payload
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     Ok(ids)
 }
 
@@ -1325,12 +1504,12 @@ fn validate_capabilities(value: Option<&Value>, position: usize) -> Result<Optio
         return Err(format!("models 第 {position} 项的 capabilities 必须是对象"));
     };
     for (key, item) in object {
-        if !capability::KEYS.contains(&key.as_str()) {
+        if !capability::is_override_key(key) {
             return Err(format!("models 第 {position} 项的能力字段不存在: {key}"));
         }
         if capability::normalize_value(key, item).is_none() {
             return Err(format!(
-                "models 第 {position} 项的能力字段 {key} 取值非法（token 键要 1~1 亿的正整数，能力开关要布尔）"
+                "models 第 {position} 项的能力字段 {key} 取值非法（token 键要 1~1 亿的正整数，能力开关要布尔，reasoningLevels 要合法档位字符串数组）"
             ));
         }
     }
@@ -1596,6 +1775,10 @@ fn validate_tool_type(value: Option<&Value>) -> Result<String, String> {
     Err("anthropicToolType 只支持 \"custom\"（留空表示不补 type）".to_string())
 }
 
+fn validate_strip_assistant_reasoning(value: Option<&Value>) -> Result<bool, String> {
+    value.map(|value| value.as_bool().ok_or_else(|| "stripAssistantReasoning 必须是布尔值".to_string())).unwrap_or(Ok(false))
+}
+
 /// 客户端形态伪装：空 = 不伪装；`opencode` = 按 OpenCode 官方 CLI 的形状补齐
 /// 请求（见 `providers::custom::emulation`）。其余值一律拒绝 —— 与
 /// `validate_tool_type` 同一理由：它是请求体修正的开关，拼错等于静默改变
@@ -1634,4 +1817,89 @@ fn validate_balance_scheme(value: Option<&Value>) -> Result<String, String> {
         "balanceScheme 只支持 {}（留空表示不查询余额）",
         BALANCE_SCHEMES.join(" / ")
     ))
+}
+
+#[cfg(test)]
+mod reasoning_compat_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_compat_option_defaults_off_and_requires_boolean() {
+        assert!(!validate_strip_assistant_reasoning(None).unwrap());
+        assert!(validate_strip_assistant_reasoning(Some(&json!(true))).unwrap());
+        assert!(!validate_strip_assistant_reasoning(Some(&json!(false))).unwrap());
+        for value in [json!("true"), json!(1), Value::Null] {
+            assert!(validate_strip_assistant_reasoning(Some(&value)).is_err());
+        }
+        assert_eq!(item_of(&Map::new())["stripAssistantReasoning"], false);
+        assert_eq!(item_of(json!({"stripAssistantReasoning":true}).as_object().unwrap())["stripAssistantReasoning"], true);
+    }
+
+    #[test]
+    fn gemini_protocol_is_valid_and_not_auto_inferred_as_openai_embeddings() {
+        assert!(valid_protocol(PROTOCOL_GEMINI));
+        let provider = json!({
+            "protocol": PROTOCOL_GEMINI,
+            "baseUrl": "https://generativelanguage.googleapis.com"
+        });
+        assert_eq!(infer_preset_model_protocol(&provider, "text-embedding-004"), None);
+        assert_eq!(infer_preset_model_protocol(&provider, "gemini-embedding-001"), None);
+        assert_eq!(infer_preset_model_protocol(&provider, "gemini-2.5-pro"), None);
+    }
+
+    #[test]
+    fn zhipu_balance_scheme_resolves_coding_endpoints_and_respects_explicit_empty() {
+        let legacy_cn_coding = json!({
+            "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+            "balanceScheme": "zhipu"
+        });
+        assert_eq!(
+            item_of(legacy_cn_coding.as_object().unwrap())["balanceScheme"],
+            json!("zhipu_coding")
+        );
+
+        let cn_anthropic = json!({
+            "baseUrl": "https://open.bigmodel.cn/api/anthropic",
+            "balanceScheme": "zhipu"
+        });
+        assert_eq!(
+            item_of(cn_anthropic.as_object().unwrap())["balanceScheme"],
+            json!("zhipu_coding")
+        );
+
+        let zai_coding = json!({
+            "baseUrl": "https://api.z.ai/api/anthropic",
+            "balanceScheme": "zhipu_zai"
+        });
+        assert_eq!(
+            item_of(zai_coding.as_object().unwrap())["balanceScheme"],
+            json!("zhipu_zai_coding")
+        );
+
+        let cn_payg = json!({
+            "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+            "balanceScheme": "zhipu_coding"
+        });
+        assert_eq!(
+            item_of(cn_payg.as_object().unwrap())["balanceScheme"],
+            json!("zhipu")
+        );
+
+        let explicitly_disabled = json!({
+            "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+            "balanceScheme": ""
+        });
+        assert_eq!(
+            item_of(explicitly_disabled.as_object().unwrap())["balanceScheme"],
+            json!("")
+        );
+
+        let pre_scheme_record = json!({
+            "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4"
+        });
+        assert_eq!(
+            item_of(pre_scheme_record.as_object().unwrap())["balanceScheme"],
+            json!("zhipu_coding")
+        );
+    }
 }

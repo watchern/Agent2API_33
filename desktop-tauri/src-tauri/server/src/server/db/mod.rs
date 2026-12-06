@@ -301,6 +301,13 @@ fn spawn_hold_watchdog() {
         .ok();
 }
 
+/// WAL 日志文件体积上限（64 MiB）。
+///
+/// SQLite 默认 `journal_size_limit = -1`（无上限），高并发把 `-wal` 冲大后即使后续只用几 MB
+/// 也不会自动缩回。设上限后，每次常规后台自动 checkpoint（PASSIVE，不阻塞读写）完成即可
+/// 自动把超限 `-wal` 裁回 64 MiB 以内，无需在运行期做阻塞式停摆回收。
+pub const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// 查询缓存的全局代号：任何会改变查询结果的写操作都推进它。
 ///
 /// 上游带来的能力：读侧（用量记录、请求统计）可以拿这个代号当缓存键的一部分，
@@ -556,13 +563,16 @@ pub fn stored_schema_version(path: &Path) -> Option<i64> {
 ///     仍共用同一个库），而进程内那把连接锁管不到另一个进程。桌面壳读设置
 ///     的那条短命连接同样设了 5 秒，两处口径一致。连接级设置，不写进库文件，
 ///     每次打开都要设。
+///   - `journal_size_limit=67108864`（64 MiB）：限制 WAL 文件在常规自动 checkpoint 完成后的
+///     最大保留体积，避免高并发冲高到数 GB 后长期不缩回；仍为连接级设置，每次打开都须写入。
 fn apply_pragmas(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=5000;",
-    )
+         PRAGMA busy_timeout=5000;
+         PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES};"
+    ))
     .map_err(|error| format!("设置数据库 PRAGMA 失败: {error}"))
 }
 
@@ -636,5 +646,55 @@ pub(crate) mod test_temp {
         pub fn path(&self) -> &Path {
             &self.path
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[test]
+    fn open_applies_wal_size_limit_and_truncate_checkpoint_clears_wal() {
+        let (db, guard) = test_temp::TempDb::open("wal-limit");
+        let wal_path = PathBuf::from(format!("{}-wal", guard.path().display()));
+
+        let limit: i64 = db
+            .with(|conn| conn.pragma_query_value(None, "journal_size_limit", |row| row.get(0)))
+            .expect("数据库句柄应可用")
+            .expect("应能读出 journal_size_limit");
+        assert_eq!(limit, WAL_SIZE_LIMIT_BYTES);
+
+        // 写入足够数据使 WAL 非空，并验证正常退出路径使用的 TRUNCATE checkpoint 能把 WAL 归零。
+        let payload = "x".repeat(64 * 1024);
+        db.with_mut(|conn| {
+            let tx = conn.transaction().expect("开启事务");
+            for i in 0..8 {
+                tx.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![format!("wal-test-{i}"), &payload],
+                )
+                .expect("写入测试数据");
+            }
+            tx.commit().expect("提交事务");
+        })
+        .expect("写库应成功");
+
+        let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(before > 0, "写入后 WAL 文件应为非空");
+
+        let (busy, log, checkpointed): (i64, i64, i64) = db
+            .with(|conn| {
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+            })
+            .expect("数据库句柄应可用")
+            .expect("TRUNCATE checkpoint 应成功");
+        assert_eq!(busy, 0);
+        assert_eq!(log, 0);
+        assert_eq!(checkpointed, 0);
+
+        let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(after, 0, "正常退出截断后 WAL 文件应归零");
     }
 }

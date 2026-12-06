@@ -191,7 +191,10 @@ pub async fn get_routing_queue(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    ok_json(queue_json(&state, model))
+    match tokio::task::spawn_blocking(move || queue_json(&state, model)).await {
+        Ok(value) => ok_json(value),
+        Err(error) => errors::management_error(500, format!("读取候选队列失败: {error}")),
+    }
 }
 
 pub(crate) fn queue_json(state: &ServerState, model: Option<String>) -> Value {
@@ -250,10 +253,11 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     let facts = crate::server::core::limiter::sources::facts();
     let limiter_counts = crate::server::core::limiter::counter::facts();
     let facts_at = started.elapsed();
+    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let limiter_blocked: HashSet<String> = scoped
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked(
-            account, &keys.for_account(account), &facts, &limiter_counts, now,
+        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
+            account, &keys.for_account(account), &facts, &limiter_counts, now, &mut free_cache,
         ))
         .filter_map(|account| routing::account_id(account).map(str::to_string))
         .collect();
