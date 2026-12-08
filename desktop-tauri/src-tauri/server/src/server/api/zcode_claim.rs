@@ -33,13 +33,6 @@
 //!     否则用户会一直点那颗按钮、每次拿回同一句「该账号已领取过」。
 //! 响应里带上落库后的状态，前端不必为了刷新那颗按钮再拉一次账号列表。
 //!
-//! ── 本期活动全部已领 = 今日已签（2026-11-15）──────────────────
-//! 活动常常跨天（周末场、周中场）：昨天领的、今天仍有效的活动不会进插件
-//! 的当日 `checkin_targets`，`dailyCheckin.completed` 因此恒为 false，
-//! 签到中心停在「待签」，而套餐弹窗里那个活动明明是「已领取」。
-//! `preview` 会读响应里的 `plans`，本期有效活动全部已领取就把当日台账
-//! 落成已完成，见 `record_all_plans_claimed`。
-//!
 //! ── 定时领取与手动领取 ──────────────────────────────────────
 //! 手动领取由本接口接收界面当次验证结果；定时领取由插件按需发布验证任务，
 //! 管理界面经 `zcode_claim_verification` 回传，继续同一轮领取和签到记账。
@@ -64,9 +57,6 @@ use serde_json::Value;
 use crate::server::errors::management_error;
 use crate::server::http::{ok_json, parse_body};
 use crate::server::ServerState;
-
-/// 插件台账里 ZCode 套餐记忆的键名（插件自己写的键，宿主只当键用）。
-const LEDGER_CLAIM_PLANS: &str = "zcodeClaimPlans";
 
 /// 取账号记录（不是 ZCode 系一律报错）。
 fn zcode_account_of(
@@ -142,73 +132,11 @@ pub async fn preview(state: &ServerState, account_id: &str) -> Response {
         return management_error(status, message);
     }
     match call_action(state, account_id, "claim.preview", &Value::Null).await {
-        Ok(mut body) => {
+        Ok(body) => {
             record_daily_checkin(state, account_id, &body);
-            record_all_plans_claimed(state, account_id, &body);
-            // 合并必须排在「本期全部已领」的判定之后：那条判定要的是「本期
-            // 活动全部已领」，把未领条目混进去会让它永远早退、账号永远停在
-            // 「待签」。
-            merge_pending_plans(state, account_id, &mut body);
             ok_json(body)
         },
         Err((status, message)) => management_error(status, message),
-    }
-}
-
-/// 把插件台账里「见过但没领到」的活动补进预览结果。
-///
-/// 插件的预览只给**已领到**的条目（靠余额通道回捞）。「当时看见了、但领取
-/// 没成功」（验证码没过 / 额度耗尽）的那一次，会在插件台账里留一条空壳记录：
-/// `owned` 为 null、名称就是 plan id、没有权益也没有有效期。宿主不把它透出，
-/// 用户在面板上就完全看不到「还有个活动等着领」，只能等下一次探测成功 ——
-/// 而探测通道恰恰是登录态失效时最先断的那条。
-///
-/// 判据：
-///   · 台账条目 `owned` 为 null（从未到账）；
-///   · 插件给的 `plans[]` 里没有同一个 planId（已领的由插件负责）。
-///
-/// 合并出来的条目标成 `claimState: "unknown"`（界面显示「状态待确认」）而不是
-/// "claimable"：宿主无从判断它现在是否还在活动期内（空壳条目连有效期都没有），
-/// 交给用户点一下试 —— 领取接口会回 already_claimed / captcha / not_found
-/// 这类明确结果，不会真金白银领错。
-fn merge_pending_plans(state: &ServerState, account_id: &str, body: &mut Value) {
-    let ledger = state.store().plugin_ledger(account_id, LEDGER_CLAIM_PLANS);
-    let Some(plans) = ledger.get("plans").and_then(Value::as_object) else { return; };
-    let verification = ledger.get("checkin_verification");
-    let Some(list) = body.get_mut("plans").and_then(Value::as_array_mut) else { return; };
-    let known: Vec<String> = list.iter()
-        .filter_map(|plan| plan.get("planId").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    for (plan_id, entry) in plans {
-        if known.iter().any(|id| id == plan_id) { continue; }
-        if entry.get("owned").is_some_and(|owned| !owned.is_null()) { continue; }
-        let failed = verification
-            .and_then(|value| value.get("plan_id").and_then(Value::as_str))
-            == Some(plan_id.as_str());
-        let message = match (failed, verification.and_then(|value| value.get("message").and_then(Value::as_str))) {
-            (true, Some(reason)) => format!("上次领取未成功（{reason}），可再次尝试"),
-            (true, None) => "上次领取未成功，可再次尝试".to_string(),
-            (false, _) => "上次见到该活动，尚未领到；可尝试领取".to_string(),
-        };
-        let name = entry
-            .get("plan")
-            .and_then(|plan| plan.get("name"))
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty() && *name != plan_id.as_str());
-        list.push(serde_json::json!({
-            "planId": plan_id,
-            "name": name,
-            "description": "",
-            "claimed": false,
-            "claimState": "unknown",
-            "claimMessage": message,
-            "source": "ledger",
-            "sources": ["ledger"],
-            "priority": 0,
-            "startsAt": Value::Null,
-            "endsAt": Value::Null,
-            "entitlements": [],
-        }));
     }
 }
 
@@ -314,70 +242,6 @@ pub async fn claim_plan(state: &ServerState, account_id: &str, body: &Bytes) -> 
         return ok_json(result);
     }
     ok_json(outcome)
-}
-
-/// 「本期活动全部已领取」也算今日已签（用户口径 2026-11-15）。
-///
-/// ZCode 没有签到接口，每天的「签到」就是领限时套餐。但插件算
-/// `dailyCheckin.completed` 时只把**今天领过 / 今天上游下发**的套餐算作
-/// 目标：跨天活动（昨天领、今天仍有效）会让 `totalCount = 0`、
-/// `completed = false`，于是签到中心停在「待签」，而套餐弹窗里那个活动
-/// 明明是「已领取」。
-///
-/// 这里直接读 `claim.preview` 返回的 `plans`（插件已把台账里已领的活动
-/// merge 回来，正是弹窗展示的那份）：本期仍有有效活动、且全部 `claimed`
-/// 时，把当日台账落成已完成。`checkin_state::apply` 会同步点亮 `checkinAt`，
-/// 签到中心 / 排程 / 补签轮共用同一份判据，无需改动它们。
-///
-/// 三种情况不落，避免活动还没开抢就误判成已签：没有本期活动、存在未领或
-/// 状态未知的活动、以及插件明确报告来源查询不完整（`sourcesComplete != true`）。
-/// 已结束的历史活动（`endsAt` 过期）不参与判定，否则 90 天台账会一直把
-/// 账号钉在「已签」。
-fn record_all_plans_claimed(state: &ServerState, account_id: &str, body: &Value) {
-    let now = crate::server::logging::now_ms();
-    let Some(plans) = body.get("plans").and_then(Value::as_array) else { return; };
-    let current: Vec<&Value> = plans
-        .iter()
-        .filter(|plan| {
-            plan.get("endsAt").and_then(Value::as_i64)
-                .map(|end| end > now / 1000)
-                .unwrap_or(true)
-        })
-        .collect();
-    if current.is_empty() { return; }
-    if !current.iter().all(|plan| {
-        plan.get("claimed").and_then(Value::as_bool) == Some(true)
-            || plan.get("claimState").and_then(Value::as_str) == Some("claimed")
-    }) {
-        return;
-    }
-    if body.get("dailyCheckin")
-        .and_then(|value| value.get("sourcesComplete").and_then(Value::as_bool))
-        != Some(true)
-    {
-        return;
-    }
-    let at = body.get("dailyCheckin")
-        .and_then(|value| value.get("at").and_then(Value::as_i64))
-        .filter(|at| *at > 0)
-        .unwrap_or(now);
-    let total = current.len() as u64;
-    // `checkin_state::apply` 要求 completed 时 count == total > 0 且来源完整，
-    // 这里按「本期活动数」如实填，不伪造领取时刻。
-    let done = serde_json::json!({
-        "at": at,
-        "kind": "plans",
-        "completed": true,
-        "completedCount": total,
-        "totalCount": total,
-        "sourcesComplete": true,
-    });
-    if let Err(message) = state.store().plugin_set_ledger(account_id, "dailyCheckin", &done) {
-        crate::server::logging::verbose(
-            "[Claim]",
-            &format!("账号 {account_id} 的「本期活动全部已领」状态未能落盘：{message}"),
-        );
-    }
 }
 
 fn record_daily_checkin(state: &ServerState, account_id: &str, body: &Value) {

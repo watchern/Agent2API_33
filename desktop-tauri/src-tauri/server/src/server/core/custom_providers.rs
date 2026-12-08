@@ -730,13 +730,6 @@ where
 }
 
 /// 按 id 取一条；不存在返回 None。
-///
-/// 热路径修正（beta-6）：旧实现 `read_items().into_iter().find(...)` 会先把
-/// 旧实现整份克隆数组再挑 1 家，账号投影里每条账号都付一次全量克隆成本
-/// （beta-4 / beta-5 实测 `reading_key` ~1.1–1.6s 的真因）。现在配置侧在载入
-/// 与每次变更时维护一份已投影的 `Arc<Vec<Value>>` 共享快照，这里只按 id 查找
-/// 并克隆命中那 1 家，既保留了 fork 的「不为找 1 条克隆 14 条」修复，也不再
-/// 需要每次持配置读锁。
 pub fn get(id: &str) -> Option<Value> {
     let id = id.trim();
     if id.is_empty() {
@@ -746,6 +739,32 @@ pub fn get(id: &str) -> Option<Value> {
         .iter()
         .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
         .cloned()
+}
+
+/// 仅读取计价目录匹配所需的 `(presetKey, baseUrl)`（均已小写去空白），
+/// 避免逐模型计价时克隆整条自定义提供商 JSON（含全部 models / mappings）。
+pub fn pricing_meta(id: &str) -> Option<(String, String)> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let list = shared_list();
+    let item = list
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))?;
+    let preset = item
+        .get("presetKey")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let base_url = item
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    Some((preset, base_url))
 }
 
 /// 这个 id 是不是**已注册的自定义提供商**。

@@ -46,7 +46,6 @@ fn stored(schema: &Schema, provider: &str) -> Map<String, Value> {
     config::with_raw(|raw| stored_from_raw(raw, schema, provider)).unwrap_or_default()
 }
 
-/// 查某个 provider 的某个字段声明的上游版本源 id。
 pub(crate) fn upstream_source(provider: &str, field: &str) -> Option<String> {
     let host = super::host_for_provider(provider)?;
     let source = host.provider_settings.lock().ok()?.get(provider).and_then(|schema| {
@@ -57,7 +56,6 @@ pub(crate) fn upstream_source(provider: &str, field: &str) -> Option<String> {
     source
 }
 
-/// 列出当前已启用插件声明的全部上游版本源（upstream_versions 定时同步用）。
 pub(crate) fn declared_upstream_sources() -> Vec<String> {
     let mut sources = HashSet::new();
     for info in super::runtime::provider_infos() {
@@ -155,6 +153,31 @@ fn render(host: &Host, provider: &str, label: &str, schema: &Schema,
         "revision": revision(host, provider, schema, &values) })
 }
 
+async fn apply_auto_effective_fallbacks(provider: &str, rendered: &mut Value) {
+    if provider != "antigravity" {
+        return;
+    }
+    let needs_agy_path = rendered
+        .pointer("/effective/agyPath")
+        .is_some_and(Value::is_null)
+        && rendered.pointer("/invalid/agyPath").is_none();
+    if !needs_agy_path {
+        return;
+    }
+    let detected = crate::server::core::blocking::run(|| {
+        super::wasm::antigravity_acp::auto_discovered_path()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let (Some(path), Some(effective)) = (
+        detected,
+        rendered.get_mut("effective").and_then(Value::as_object_mut),
+    ) {
+        effective.insert("agyPath".to_string(), Value::String(path));
+    }
+}
+
 async fn row(host: &Arc<Host>, provider: &str, label: &str, schema: &Schema) -> Result<Value, GatewayError> {
     let _lease = host.activity.acquire().ok_or_else(|| GatewayError::with_status(409, "插件正在切换"))?;
     let generation = host.generation.load(Ordering::Acquire);
@@ -179,7 +202,9 @@ async fn row(host: &Arc<Host>, provider: &str, label: &str, schema: &Schema) -> 
     if !host.ready() || host.generation.load(Ordering::Acquire) != generation {
         return Err(GatewayError::with_status(503, "提供商插件当前不可用或已重新加载"));
     }
-    Ok(render(host, provider, label, schema, stored(schema, provider), overrides))
+    let mut rendered = render(host, provider, label, schema, stored(schema, provider), overrides);
+    apply_auto_effective_fallbacks(provider, &mut rendered).await;
+    Ok(rendered)
 }
 
 pub(crate) async fn snapshot() -> Value {
@@ -255,6 +280,7 @@ pub(crate) async fn configure(provider: &str, expected: &str, patch: &Value) -> 
     }
     let overrides = current["overrides"].as_object().cloned().unwrap_or_default();
     let mut result = render(&host, provider, provider, &schema, stored(&schema, provider), overrides);
+    apply_auto_effective_fallbacks(provider, &mut result).await;
     result["saved"] = json!(saved);
     Ok(result)
 }

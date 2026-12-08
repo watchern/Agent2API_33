@@ -11,8 +11,8 @@ use crate::server::core::model_meta;
 use crate::server::core::model_rules;
 use crate::server::core::models::{list_item, list_response_from, model_id, suggest_from};
 
-use super::routing::{builtin_target, entry_id_in_manifest};
-use super::{active_manifests, aggregate_source, managed_manifests, manifest_for_provider, refresh_meta_for_provider};
+use super::routing::{builtin_target, entry_id_in_manifest, providers_for_model_with};
+use super::{active_manifests, aggregate_source, all_provider_ids, managed_manifests, manifest_for_provider, refresh_meta_for_provider};
 
 /// 一家会对外广告哪些名字：清单里原生的上游 id + **已启用**的映射别名。
 ///
@@ -78,96 +78,14 @@ fn public_builtin_items(active: &[(String, Vec<Value>)]) -> Vec<(String, Value)>
 }
 
 pub fn models_response(store: &AccountStore, scope: Option<&KeyScope>) -> Value {
-    // 无 scope 的聚合目录走**内容指纹缓存**（2026-11-12）。
-    //
-    // /api/session 首屏与 /v1/models 都在这条热路径上，完整建一次目录在
-    // 本机是几十秒级（见下方插桩说明）。缓存键曾经是「账号 revision +
-    // 目录 generation」，但实测（beta.8）revision 每 ~12 秒就被推进一次 ——
-    // 提供商目录刷新后写账号台账（usageCredentialRevision），update_hook
-    // 把它计为一次账号行变更 —— 而台账写**不改变模型清单的任何内容**：
-    // 清单只取决于「哪些家可用」+ 目录 generation + 自定义家/路由组配置。
-    // 于是缓存每轮轮询必失效，40-90 秒的重建每轮都跑。
-    //
-    // 现在的键是「可用提供商集合指纹 + 目录 generation」：台账写不改变
-    // available_providers（启用/凭证变化才会），缓存稳定命中；用户启停
-    // 账号、装/卸插件（available_providers 变）或改模型规则/自定义家/
-    // 路由组（generation 变）时照常失效。语义差异只有一处：路由组条目
-    // 对「成员账号是否存在」的匹配在账号行变更后延迟一轮 —— 台账写不
-    // 启停账号，实际不可见。
-    //
-    // 带 scope 的调用（受限 Key 过滤）走原路径，不进缓存。
-    if scope.is_none() && store.database().is_some() {
-        let fingerprint = providers_fingerprint(store);
-        let metadata = super::generation();
-        if let Some(cached) = MODELS_CACHE.read().ok().and_then(|guard| guard.clone()) {
-            if cached.0 == fingerprint && cached.1 == metadata {
-                return (*cached.2).clone();
-            }
-        }
-        // 旧插桩只在 models_response_with_active 内部起表，而 active_manifests
-        // 在它的计时器**之前**执行 —— 那一段慢时日志反而全程沉默（beta.15
-        // 实测 /api/session 的模型目录阶段 36-38 秒、[Models] 一条不打）。
-        // 这里把「清单一准备 + 视图合成」一起计时，超过 1 秒留一行痕迹。
-        let build_started = std::time::Instant::now();
-        let active = active_manifests(store);
-        let active_count = active.len();
-        let built = models_response_with_active(store, scope, active);
-        if build_started.elapsed().as_millis() > 1_000 {
-            crate::server::logging::console(
-                "[Models]",
-                &format!(
-                    "聚合目录重建 {} ms（清单准备 + 视图合成，{} 家）",
-                    build_started.elapsed().as_millis(),
-                    active_count,
-                ),
-            );
-        }
-        // 旧实现直接用构建**前**捕获的 generation 入缓存：启动期插件持续
-        // 注册、generation 一路推进（现场 52→64→68→70）时，这份结果会被
-        // 记成一个再也比对不上的旧键，之后每轮请求都白重建一次。
-        //
-        // 这里只在「构建前后版本号没漂移」时入缓存。漂移就丢弃、下轮重建：
-        // 不能反过来把旧内容配上新 generation 存进去 —— 那样新装的插件 /
-        // 刚启用的账号会被这份陈旧目录一直挡在 /v1/models 外面。与
-        // routing_snapshot 不同，这条缓存没有等待者自旋，丢弃不会活锁。
-        let stable = providers_fingerprint(store) == fingerprint
-            && super::generation() == metadata;
-        if stable {
-            if let Ok(mut guard) = MODELS_CACHE.write() {
-                *guard = Some((fingerprint, metadata, std::sync::Arc::new(built.clone())));
-            }
-        }
-        return built;
-    }
     models_response_with_active(store, scope, active_manifests(store))
 }
-
-/// 缓存键里的「哪些家可用」指纹：账号台账写不改变它，启停账号 / 装卸
-/// 插件才会。抽成函数让命中检查与收尾入缓存用同一套算法。
-fn providers_fingerprint(store: &AccountStore) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let snapshot = store.routing_snapshot();
-    let mut providers: Vec<&String> = snapshot.available_providers.iter().collect();
-    providers.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    providers.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// 无 scope 聚合目录的内容指纹缓存：`(可用提供商指纹, catalog_generation, Value)`。
-static MODELS_CACHE: std::sync::RwLock<
-    Option<(u64, u64, std::sync::Arc<Value>)>,
-> = std::sync::RwLock::new(None);
 
 pub(super) fn models_response_with_active(
     store: &AccountStore,
     scope: Option<&KeyScope>,
     active: Vec<(String, Vec<Value>)>,
 ) -> Value {
-    // 分段计时（2026-11-12 剖析插桩）：实测 session_models 段 40-90 秒，
-    // 但整条路径读下来全是内存操作 —— 用这四段计时把「到底哪段慢」钉死。
-    // 超过 1 秒才打（console，不落库），正常请求零开销。
-    let started = std::time::Instant::now();
     let active: Vec<_> = active.into_iter()
         .filter(|(provider, _)| key_scope::allows_provider(scope, provider))
         .collect();
@@ -176,29 +94,11 @@ pub(super) fn models_response_with_active(
         .map(|(_, item)| item)
         .filter(|item| key_scope::allows_model(scope, &model_id(item)))
         .collect();
-    let builtin_at = started.elapsed();
     let builtin_count = data.len();
     super::super::custom::append_models_response(store, scope, &mut data);
-    let custom_at = started.elapsed();
     crate::server::core::routing_groups::append_public(store, scope, &mut data);
-    let groups_at = started.elapsed();
     let source = if data.len() > builtin_count { "aggregate" } else { source };
-    let result = list_response_from(data, source, refreshed_at);
-    if started.elapsed().as_millis() > 1_000 {
-        crate::server::logging::console(
-            "[Models]",
-            &format!(
-                "模型目录构建 {} ms（内置 {} ms / 自定义 {} ms / 路由组 {} ms，共 {} 条，家 {} 个）",
-                started.elapsed().as_millis(),
-                builtin_at.as_millis(),
-                custom_at.as_millis(),
-                groups_at.as_millis(),
-                builtin_count,
-                active.len(),
-            ),
-        );
-    }
-    result
+    list_response_from(data, source, refreshed_at)
 }
 
 /// 一家可用提供商都没有时（没加账号），入口校验要跳过「广告里有才放行」与
@@ -262,24 +162,18 @@ pub fn suggest_advertised(store: &AccountStore, model: &str, limit: usize) -> Ve
 }
 
 pub fn session_models(store: &AccountStore) -> Vec<Value> {
-    // 同一家在目录里通常占十几条模型，展示名没必要逐条重算：一次请求内
-    // 按 provider 去重（beta.15 的 34 条 / 5 家 → 5 次而不是 34 次）。
-    let mut labels: HashMap<String, String> = HashMap::new();
     models_response(store, None).get("data").and_then(Value::as_array)
         .cloned().unwrap_or_default().into_iter().map(|mut item| {
             let provider = item.get("owned_by").and_then(Value::as_str).unwrap_or("").to_string();
             let is_default = item.get("is_default").cloned().unwrap_or(Value::Bool(false));
             if let Some(object) = item.as_object_mut() {
-                let label = labels.entry(provider.clone())
-                    .or_insert_with(|| super::super::label_of(&provider)).clone();
-                object.insert("providerLabel".to_string(), Value::String(label));
+                object.insert("providerLabel".to_string(), Value::String(super::super::label_of(&provider)));
                 object.insert("provider".to_string(), Value::String(provider));
                 object.insert("isDefault".to_string(), is_default);
             }
             item
         }).collect()
 }
-
 
 pub fn models_by_provider(store: &AccountStore) -> Value {
     let mut map = Map::new();
@@ -310,6 +204,7 @@ pub fn models_by_provider(store: &AccountStore) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn push_managed_model(
     rules: &model_rules::ModelRules,
+    mappings_by_target: &HashMap<String, Vec<usize>>,
     pricing: &crate::server::core::model_pricing::ModelPricingSettings,
     now_ms: i64,
     models: &mut Vec<Value>,
@@ -337,21 +232,24 @@ fn push_managed_model(
         "isDefault": true, "dangling": false, "carried": true,
     }));
     let mut aliases = Vec::new();
-    for (index, mapping) in rules.mappings.iter().enumerate() {
-        if !mapping.target.eq_ignore_ascii_case(&id)
-            || !mapping.provider.as_deref().map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
-        { continue; }
-        attached.insert(index);
-        if mapping.alias.eq_ignore_ascii_case(&id)
-            || aliases.iter().any(|alias: &String| alias.eq_ignore_ascii_case(&mapping.alias))
-        { continue; }
-        let Some(effective) = rules.binding(provider, &mapping.alias, &id) else { continue };
-        aliases.push(mapping.alias.clone());
-        mappings.push(json!({
-            "alias": effective.alias, "target": id, "provider": provider,
-            "enabled": rules.binding_enabled(provider, &effective.alias, &id, manifest), "reasoning": effective.reasoning,
-            "isDefault": false, "dangling": false, "carried": true,
-        }));
+    if let Some(indices) = mappings_by_target.get(&id.to_ascii_lowercase()) {
+        for &index in indices {
+            let mapping = &rules.mappings[index];
+            if !mapping.provider.as_deref().map_or(true, |owner| owner.eq_ignore_ascii_case(provider)) {
+                continue;
+            }
+            attached.insert(index);
+            if mapping.alias.eq_ignore_ascii_case(&id)
+                || aliases.iter().any(|alias: &String| alias.eq_ignore_ascii_case(&mapping.alias))
+            { continue; }
+            let Some(effective) = rules.binding(provider, &mapping.alias, &id) else { continue };
+            aliases.push(mapping.alias.clone());
+            mappings.push(json!({
+                "alias": effective.alias, "target": id, "provider": provider,
+                "enabled": rules.binding_enabled(provider, &effective.alias, &id, manifest), "reasoning": effective.reasoning,
+                "isDefault": false, "dangling": false, "carried": true,
+            }));
+        }
     }
     let source = if item.get("_manualModel").and_then(Value::as_bool) == Some(true) {
         "manual"
@@ -466,14 +364,21 @@ pub fn manage_view(store: &AccountStore) -> Value {
     // 是「清单的可视检查」，同 id 画出两行会连带下面那条默认映射也重复一条。
     // 这一层独立于源头：不管哪家目录出了脏数据，这里只认第一次出现的那条。
     let mut claimed: HashSet<(String, String)> = HashSet::new();
-    // 本视图里**真正出现了的家**（= 有可用账号的家）。悬空映射的归属家不在这份名单里
-    // 时就不列它 —— 页面上根本没有这一家（左栏也不会有它），把它名下的映射列出来
-    // 只会多出一批用户在这儿无从下手的条目（要管那家得先去账号页把它加回来）。
-    let mut managed_providers = HashSet::new();
+    // 按 target 小写预建映射索引，避免每个模型都线性扫描整份 mappings 表。
+    let mut mappings_by_target: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, mapping) in rules.mappings.iter().enumerate() {
+        mappings_by_target
+            .entry(mapping.target.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+    }
+    // 本视图里**真正出现了的家**（= 有可用账号的家）及其已构建的清单。悬空映射复用这份清单，
+    // 不再在循环里反复调用 `manifest_for_provider`。
+    let mut managed_manifests_map: HashMap<String, Vec<Value>> = HashMap::new();
     let pricing = crate::server::core::model_pricing::settings();
     let now_ms = crate::server::logging::now_ms();
     for (provider, mut manifest) in managed_manifests(store) {
-        managed_providers.insert(provider.to_lowercase());
+        let provider_lower = provider.to_lowercase();
         manifest.sort_by_key(|item| !rules.default_enabled(&provider, &model_id(item)));
         let (remote, refreshed_at) = refresh_meta_for_provider(&provider);
         let source = if remote { "remote" } else { "builtin" };
@@ -489,28 +394,53 @@ pub fn manage_view(store: &AccountStore) -> Value {
         }));
         for item in manifest.iter().cloned() {
             push_managed_model(
-                &rules, &pricing, now_ms, &mut models, &mut mappings, &mut attached, &mut claimed,
+                &rules, &mappings_by_target, &pricing, now_ms, &mut models, &mut mappings, &mut attached, &mut claimed,
                 &provider, source, refreshed_at, &manifest, item,
             );
         }
+        managed_manifests_map.insert(provider_lower, manifest);
     }
+    // 仅在真的存在「无归属家的旧版全局悬空映射」时懒构建一次全量提供商清单，并复用到所有全局悬空映射。
+    let mut all_provider_manifests: Option<Vec<(String, Vec<Value>)>> = None;
+    let mut custom_providers_cache: Option<std::sync::Arc<Vec<Value>>> = None;
     for (index, mapping) in rules.mappings.iter().enumerate() {
         if attached.contains(&index) { continue; }
-        // 归属的家不在本视图里就跳过（见 `managed_providers` 的说明）。旧版全局
+        // 归属的家不在本视图里就跳过（见 `managed_manifests_map` 的说明）。旧版全局
         // 条目（provider 缺失）不属于任何一家，不受这条约束 —— 它是「对所有家生效」
         // 的遗留形态，没有「哪一家没出现」这回事。
-        if let Some(provider) = mapping.provider.as_deref() {
-            if !managed_providers.contains(&provider.to_lowercase()) {
-                continue;
-            }
-        }
-        let carried = match mapping.provider.as_deref() {
-            Some(provider) => entry_id_in_manifest(&manifest_for_provider(provider), &mapping.target).is_some(),
-            None => !super::providers_for_model(&mapping.target).is_empty(),
+        let owner_manifest = match mapping.provider.as_deref() {
+            Some(provider) => match managed_manifests_map.get(&provider.to_lowercase()) {
+                Some(manifest) => Some((provider, manifest.as_slice())),
+                None => continue,
+            },
+            None => None,
         };
-        let enabled = mapping.provider.as_deref().map_or(mapping.enabled, |provider| {
-            rules.binding_enabled(provider, &mapping.alias, &mapping.target, &manifest_for_provider(provider))
-        });
+        let carried = match owner_manifest {
+            Some((_, manifest)) => entry_id_in_manifest(manifest, &mapping.target).is_some(),
+            None => {
+                let manifests = all_provider_manifests.get_or_insert_with(|| {
+                    all_provider_ids()
+                        .into_iter()
+                        .map(|provider| {
+                            let manifest = managed_manifests_map
+                                .get(&provider.to_lowercase())
+                                .cloned()
+                                .unwrap_or_else(|| manifest_for_provider(&provider));
+                            (provider, manifest)
+                        })
+                        .collect()
+                });
+                let custom_list = custom_providers_cache
+                    .get_or_insert_with(crate::server::core::custom_providers::shared_list);
+                !providers_for_model_with(&rules, manifests, custom_list, &mapping.target).is_empty()
+            }
+        };
+        let enabled = match owner_manifest {
+            Some((provider, manifest)) => {
+                rules.binding_enabled(provider, &mapping.alias, &mapping.target, manifest)
+            }
+            None => mapping.enabled,
+        };
         mappings.push(json!({
             "alias": mapping.alias, "target": mapping.target, "provider": mapping.provider,
             "enabled": enabled, "reasoning": mapping.reasoning,

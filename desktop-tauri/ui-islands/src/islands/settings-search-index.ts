@@ -171,6 +171,14 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     selector: '#settings-login-no-auto-open',
     heading: t('AI 账号授权方式'),
   },
+  {
+    id: 'general-onboarding',
+    category: 'general',
+    title: t('新手引导'),
+    summary: t('重新播放界面功能悬浮导览，或重新打开首次启动设置向导'),
+    keywords: '新手引导 新手教程 导览 向导 首次启动 onboarding tutorial tour wizard guide',
+    heading: t('新手引导'),
+  },
 
   // ── 显示 ──
   {
@@ -265,6 +273,15 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     heading: t('客户端识别'),
   },
   {
+    id: 'gateway-usage-schedule',
+    category: 'gateway',
+    title: t('余额自动查询调度'),
+    summary: t('配置调用后快速补查、空闲账号自动降频、已禁用账号策略与同出口防风控错峰'),
+    keywords: '余额 额度 查询 调度 降频 错峰 补查 空闲 禁用 风控 usage query schedule throttle stagger',
+    selector: '#settings-usage-schedule',
+    heading: t('余额自动查询调度'),
+  },
+  {
     id: 'gateway-queue',
     category: 'gateway',
     title: t('排队等待'),
@@ -281,6 +298,15 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     keywords: '超时 连接超时 响应超时 流式 空闲 断流 timeout connect headers stream body',
     selector: '#settings-timeout-connect',
     heading: t('请求超时'),
+  },
+  {
+    id: 'gateway-stream-keepalive',
+    category: 'gateway',
+    title: t('心跳保活'),
+    summary: t('配置下游 SSE 注释心跳与 WebSocket Ping 间隔，避免长连接被代理空闲断开'),
+    keywords: '心跳 保活 断连 空闲超时 sse websocket ping keepalive heartbeat cloudflare nginx',
+    selector: '#settings-stream-keepalive',
+    heading: t('心跳保活'),
   },
   {
     id: 'gateway-image-compress',

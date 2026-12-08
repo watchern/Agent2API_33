@@ -2,8 +2,6 @@
 
 mod check;
 mod download;
-/// jsDelivr 三线路路由与测速：宿主/插件的仓库文件读取统一走它。
-pub mod jsdelivr;
 pub mod capabilities;
 pub mod systemd;
 pub mod windows_service;
@@ -24,7 +22,6 @@ pub(crate) mod client;
 // 一律返回「不支持」）。
 pub mod selfupdate;
 mod version;
-/// 官网上游版本清单抓取（upstream_versions 的定时同步依赖）。
 pub mod website;
 
 use std::path::{Path, PathBuf};

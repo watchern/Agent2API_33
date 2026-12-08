@@ -31,7 +31,7 @@ pub const DEFAULT_PORT: u16 = 3065;
 ///
 /// release 构建（唯一的发布形态）行为不变，仍用 [`DEFAULT_PORT`]。
 pub const DEV_PORT: u16 = 3066;
-pub const REQUEST_TIMEOUT_MS: u64 = 120_000;
+pub const REQUEST_TIMEOUT_MS: u64 = 60_000;
 
 /// 本次运行实际使用的端口。
 ///
@@ -289,19 +289,10 @@ pub async fn call_with_timeout(
     call_with_retry_policy(method, path, body, timeout_ms, false).await
 }
 
-/// 本机管理会话确认类请求：会话在过程中变化时不自动重发，避免把旧确认
-/// 打到新会话上（上游 beta.6 的安全口径）。命令层与托管登录流程都走这里。
 pub async fn call_without_auth_replay(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     call_with_retry_policy(method, path, body, REQUEST_TIMEOUT_MS, true).await
 }
 
-/// 合并丢失后补回（上游 3.5.1）：统一的重试策略入口。
-///
-/// `never=true` 时标记 no_auth_replay —— 一批会改变本机管理会话的请求
-/// （登录、账号操作、签到领取等）在会话 generation 变化后不自动重发，
-/// 防止旧请求误落到新会话；同时记录起始 generation，发请求前后都校验。
-/// 慢调用观测（fork 2026-11-09 排障）并入此处：正常管理请求是毫秒级，
-/// 超过 5 秒与网关侧 get_session 分段计时配对，定位调度/传输卡点。
 async fn call_with_retry_policy(
     method: &str,
     path: &str,
@@ -309,7 +300,6 @@ async fn call_with_retry_policy(
     timeout_ms: u64,
     never: bool,
 ) -> Result<Value, String> {
-    let started = std::time::Instant::now();
     let generation = crate::panel_session::revision();
     let no_auth_replay = never || url::Url::parse(&format!("http://127.0.0.1:{}{path}", proxy_port()))
         .is_ok_and(|url| {
@@ -344,21 +334,11 @@ async fn call_with_retry_policy(
     if recovered && no_auth_replay {
         return Err("本机管理会话已变化，本次确认或请求没有自动重发；请重新读取状态".into());
     }
-    let result = if recovered {
+    if recovered {
         let retried = send_once(method, path, body, timeout_ms).await?;
-        unwrap_envelope(&retried.text, retried.status)
-    } else {
-        unwrap_envelope(&first.text, first.status)
-    };
-    let elapsed = started.elapsed();
-    if elapsed >= std::time::Duration::from_secs(5) {
-        crate::server::logging::log_with_level(
-            "[Bridge]",
-            &format!("{method} {path} 耗时 {} ms（壳侧总时长，含会话恢复与重试）", elapsed.as_millis()),
-            "warn",
-        );
+        return unwrap_envelope(&retried.text, retried.status);
     }
-    result
+    unwrap_envelope(&first.text, first.status)
 }
 
 /// 一次请求的原始结果（保留文本与解析值，供鉴权判定与信封解包共用）。

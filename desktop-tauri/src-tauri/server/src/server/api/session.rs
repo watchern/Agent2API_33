@@ -27,7 +27,7 @@
 //!   models          ← 模型目录（切片 4 起为真实清单，含远程刷新结果）
 //!   sanitizeBlacklistFingerprints ← 出站指纹脱敏开关（与 GET /api/sanitize 同源）
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Json, OriginalUri, Query, State};
@@ -44,53 +44,25 @@ use crate::server::logging;
 use crate::server::ServerState;
 
 /// GET /api/session —— 首屏状态（管理面鉴权见 http.rs）
-///
-/// ── 分段计时（2026-11-09 排障插桩）──────────────────────────
-/// 这个 handler **没有任何 await**：一旦客户端侧 60 秒超时而这里记录的总耗时
-/// 是毫秒级，就说明请求根本没被调度到（tokio 工作线程被别处的同步库操作饿死）
-/// 或响应卡在传输层 —— 而不是 handler 慢。每段耗时落在哪一格，痕迹里一眼可辨。
 pub async fn get_session(State(state): State<ServerState>, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
-    let started = std::time::Instant::now();
-    crate::server::logging::console("[Session]", "→ 进入 handler（入口即日志：入口出现而出口不出现 = 卡在某个阶段内部）");
-    let mut stages: Vec<(&'static str, std::time::Duration)> = Vec::new();
     let snapshot = config::current();
     let plugin_startup = crate::server::core::plugin_host::startup::snapshot();
     // 可见账号与路由页预演共用同一份快照，插件未就绪的账号不参与。
-    // `?accounts=index` 走轻量首屏：只要账号索引，不要完整账号行。
     let index_only = query.get("accounts").is_some_and(|value| value == "index");
-    let accounts = {
-        crate::server::logging::console("[Session]", "→ 阶段：列表");
-        let stage = std::time::Instant::now();
-        let value = if index_only {
-            crate::server::core::blocking::in_place(|| crate::server::core::accounts_list::summary(state.store()))
-        } else { state.store().list_visible_accounts() };
-        stages.push(("列表", stage.elapsed()));
-        value
-    };
-    let routed = {
-        crate::server::logging::console("[Session]", "→ 阶段：路由预演");
-        let stage = std::time::Instant::now();
-        let route_accounts = if index_only {
-            let cached = state.store().routing_snapshot();
-            cached.accounts.iter().filter(|account| crate::server::core::account_store::store_view::account_visible(
-                crate::server::core::routing::provider_of(account),
-            )).map(|account| account.as_ref().clone()).collect()
-        } else { crate::server::core::routing::accounts_of(&accounts) };
-        let value = super::routing_api::queue_for_accounts(
-            &state, snapshot.last_request_model().map(str::to_string), &route_accounts,
-        )
-            .get("pickedId").and_then(Value::as_str).filter(|id| !id.is_empty())
-            .map(|id| Value::String(id.to_string())).unwrap_or(Value::Null);
-        stages.push(("路由预演", stage.elapsed()));
-        value
-    };
-    let summary = {
-        crate::server::logging::console("[Session]", "→ 阶段：认证摘要");
-        let stage = std::time::Instant::now();
-        let value = state.auth().get_config_summary();
-        stages.push(("认证摘要", stage.elapsed()));
-        value
-    };
+    let accounts = if index_only { crate::server::core::blocking::in_place(|| crate::server::core::accounts_list::summary(state.store())) }
+        else { state.store().list_visible_accounts() };
+    let route_accounts = if index_only {
+        let cached = state.store().routing_snapshot();
+        cached.accounts.iter().filter(|account| crate::server::core::account_store::store_view::account_visible(
+            crate::server::core::routing::provider_of(account),
+        )).map(|account| account.as_ref().clone()).collect()
+    } else { crate::server::core::routing::accounts_of(&accounts) };
+    let routed = super::routing_api::queue_for_accounts(
+        &state, snapshot.last_request_model().map(str::to_string), &route_accounts,
+    )
+        .get("pickedId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        .map(|id| Value::String(id.to_string())).unwrap_or(Value::Null);
+    let summary = state.auth().get_config_summary();
     let configured = summary
         .get("configured")
         .and_then(Value::as_bool)
@@ -104,18 +76,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         crate::server::core::plugin_host::provider_icons_with_rev,
     );
     let icons_unchanged = expected_icons_rev.as_deref() == Some(provider_icons_rev.as_str());
-    let mut payload = {
-        crate::server::logging::console("[Session]", "→ 阶段：会话状态（get_status）");
-        let session_status = state.auth().get_status();
-        crate::server::logging::console("[Session]", "→ 阶段：模型聚合目录（session_models）");
-        let models_started = Instant::now();
-        let models = crate::server::core::providers::catalog::session_models(state.store());
-        crate::server::logging::console("[Session]", &format!("→ 模型聚合目录耗时 {} ms", models_started.elapsed().as_millis()));
-        crate::server::logging::console("[Session]", "→ 阶段：代理摘要（proxies_summary）");
-        let proxies = proxies_summary();
-        crate::server::logging::console("[Session]", "→ 阶段：插件账号能力（account_features）");
-        let features = account_features();
-        json!({
+    let mut payload = json!({
         "health": {
             "upstreamConfigured": configured,
             "upstreamBaseUrl": summary.get("baseUrl").cloned().unwrap_or(Value::Null),
@@ -129,7 +90,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
                     .unwrap_or_else(|| Value::String(UNCONFIGURED_REASON.to_string()))
             },
         },
-        "session": session_status,
+        "session": state.auth().get_status(),
         // accounts.currentAccountId = **不限模型**的队首（判据 = 启用 + 有可用凭证 +
         // 优先级序，见 core::account_store）。它回答「队列第一位是谁」，别的地方
         // （凭证来源、刷新目标）读的也一直是它，语义不变。
@@ -141,13 +102,15 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 与路由页共用的无会话预演队首，包含自动消耗规则与运行期保护。
         "routedAccountId": routed,
         "defaultModel": snapshot.default_model(),
-        "proxies": proxies,
+        "proxies": proxies_summary(),
         // 模型目录真值（对照 server.mjs 802-804 的字段形状 {id, name, isDefault, credits}）。
         // 来源是**聚合目录**（`providers::catalog::session_models`），与 `GET /v1/models`
         // 同一份合并结果：界面上的模型清单必须等于客户端能拿到的清单，否则用户会照着一个
         // 路由不到的模型名去调（改造前这里只读 workbuddy 单家，另三家在界面上不可见）。
         // 每条另带 provider / providerLabel，供网关页按家分组。
-        "models": models,
+        "models": crate::server::core::blocking::in_place(|| {
+            crate::server::core::providers::catalog::session_models(state.store())
+        }),
         // 启动期的历史统计整理是否还在后台跑（模型维度回填 / 来源维度回填 /
         // 保留期裁剪）。界面可据此显示一条轻提示；它不影响账号与转发。
         "maintenance": { "running": state.startup_maintenance_running() },
@@ -162,25 +125,16 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 中间态（那会让整列闪一下）。
         //
         // 没申报的家不在表里 —— 界面走自己的兜底表，旧插件照常工作。
-        "accountFeatures": features,
+        "accountFeatures": account_features(),
         "desktopLaunch": crate::server::core::plugin_host::wasm::desktop_launch::summaries(),
         "desktopLaunchHost": crate::server::core::plugin_host::wasm::desktop_launch::host_status(),
         "providerIconsRev": provider_icons_rev,
         "pluginStartup": plugin_startup,
-        })
-    };
+    });
     if icons_unchanged {
         payload["providerIconsUnchanged"] = Value::Bool(true);
     } else {
         payload["providerIcons"] = provider_icons;
-    }
-    let total = started.elapsed();
-    if total >= std::time::Duration::from_millis(200) {
-        let detail = stages.iter()
-            .map(|(name, elapsed)| format!("{name} {}ms", elapsed.as_millis()))
-            .collect::<Vec<_>>()
-            .join(" / ");
-        crate::server::logging::console("[Session]", &format!("GET /api/session 总耗时 {} ms（{detail}）—— 超过 200ms 属异常，正常毫秒级", total.as_millis()));
     }
     ok_json(payload)
 }

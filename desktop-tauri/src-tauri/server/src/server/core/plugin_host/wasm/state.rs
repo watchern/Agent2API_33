@@ -20,7 +20,6 @@ pub(super) struct Transient {
     sequence: u64,
 }
 
-/// 会话状态与领取验证租约共用同一把锁，保证 CAS 与租约状态原子提交。
 #[derive(Default)]
 pub(super) struct ConversationState {
     pub(super) state: Transient,
@@ -59,13 +58,11 @@ impl Transient {
             value: Value::Null, bytes: 4, _memory: memory });
         Ok(())
     }
-    /// 读取一个状态槽的当前值（领取验证租约的 CAS 校验用；过期视为不存在）。
     pub(super) fn value(&self, namespace: &str, key: &str) -> Option<&Value> {
         self.entries.get(&format!("{namespace}\0{key}")).filter(|entry| entry.expires > crate::server::logging::now_ms())
             .map(|entry| &entry.value)
     }
 
-    /// 清除领取验证租约发布在状态槽里的请求；仅当槽里的 requestId 匹配时清除。
     pub(super) fn clear_request(&mut self, namespace: &str, key: &str, request: &str) {
         let id = format!("{namespace}\0{key}");
         let Some(entry) = self.entries.get_mut(&id).filter(|entry| entry.value["request"]["requestId"] == request) else { return; };
@@ -141,8 +138,6 @@ impl Context {
                 use sha2::{Digest, Sha256};
                 let identity = format!("{:x}", Sha256::digest(self.identity.as_bytes()));
                 let namespace = format!("{provider}\0{account}\0{identity}\0{session}");
-                // 领取交互的 conversation 状态走 lease 的 CAS 包装；普通调用由同一入口
-                // 直通（上游已把两条路径合并，避免租约清理时序与普通写入分叉）。
                 super::verification::lease::state_invoke(self, method, &namespace, key, params).await
             }
             Some("account") => {

@@ -13,7 +13,6 @@ desktop-tauri/target/
 # 本地开发过程产物
 .zcode/
 .verify/
-_verify*/
 .antigravitycli
 prototype/
 prototypes/
@@ -82,5 +81,3 @@ desktop-tauri/mobile/ios/DerivedData/
 # 提供商插件（独立仓库的本地开发目录，不得进入本仓库历史）
 /agent2api-providers/
 /plugin/
-.idea
-.cargo

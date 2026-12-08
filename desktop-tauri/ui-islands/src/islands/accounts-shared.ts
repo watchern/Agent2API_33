@@ -113,6 +113,8 @@ export type BatchAccountsPayload = {
   ids: string[]
   proxy?: unknown
   maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
   usageQuery?: UsageQuerySettings
   limiterGroups?: LimiterGroup[]
   limiters?: LimiterRule[]
@@ -133,8 +135,11 @@ export type AccountUpdateResult = {
   list?: AccountsSnapshot
 }
 
-/** 与后端 MAX_CONCURRENT_LIMIT 一致。 */
+/** 与后端 MAX_CONCURRENT_LIMIT / MAX_RPM_LIMIT / MAX_RPM_WAIT_SECONDS 一致。 */
 export const ACCOUNT_CONCURRENCY_MAX = 999
+export const ACCOUNT_RPM_MAX = 100_000
+export const ACCOUNT_RPM_WAIT_DEFAULT = 60
+export const ACCOUNT_RPM_WAIT_MAX = 300
 
 /**
  * 一个 Token 规则窗口在**当前窗口**的消耗读数（用量快照 `tokenUsage` 的行，
@@ -238,6 +243,8 @@ export type AccountRecord = {
    */
   balanceQuery?: BalanceQueryPublic
   maxConcurrent?: number
+  maxRpm?: number
+  rpmWaitSeconds?: number
   allowRouteSkip?: boolean
   checkinAt?: number
   /**
@@ -387,6 +394,8 @@ export type AccountsBridge = {
   getAllBalances(id?: string): Promise<{ results?: Array<Record<string, unknown>> } | null | undefined>
   startBalanceQuery(target?: string | string[], replace?: boolean): Promise<UsageQueryStart>
   cancelBalanceQuery(id: string, requestId: string): Promise<{ cancelled: boolean }>
+  getUsageSchedule?(): Promise<unknown>
+  saveUsageSchedule?(patch: Record<string, unknown>): Promise<unknown>
   /**
    * 用量快照（后端 `usage_query::snapshot`）：余额结论之外还带 Token 限制器的
    * 周期读数 —— `tokenAt` 是这批读数的计算时刻（与余额的 `at` 各走各的，前端

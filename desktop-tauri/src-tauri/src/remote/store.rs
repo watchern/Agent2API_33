@@ -69,6 +69,7 @@ pub struct Runtime {
     profiles: Profiles,
     active: String,
     generation: u64,
+    session_revision: u64,
     switching: bool,
     credentials: HashMap<String, Credential>,
 }
@@ -158,6 +159,7 @@ pub fn initialize() -> Result<bool, String> {
             profiles,
             active,
             generation: 1,
+            session_revision: 1,
             credentials,
             switching: false,
         }))
@@ -211,6 +213,12 @@ pub fn current(expected: Option<&str>) -> Result<(Profile, String, Option<Creden
 }
 pub fn check(expected: Option<&str>) -> Result<(), String> {
     lock()?.check(expected)
+}
+pub fn session_revision() -> u64 {
+    lock().map(|s| s.session_revision).unwrap_or(0)
+}
+pub fn base_for_connection(expected: Option<&str>) -> Result<String, String> {
+    Ok(current(expected)?.0.base)
 }
 /// 返回当前已登录远端服务器的档案与连接标识（未登录、正在切换或本机模式返回 None）。
 pub fn active_authenticated() -> Option<(Profile, String)> {
@@ -314,7 +322,12 @@ impl Runtime {
             .append_pair("base", &p.base)
             .append_pair("name", &p.name)
             .finish();
-        format!("index.html?{query}")
+        let entry = if self.credentials.contains_key(&p.id) {
+            "index.html"
+        } else {
+            "login.html"
+        };
+        format!("{entry}?{query}")
     }
     pub fn save(&mut self, id: Option<&str>, name: &str, raw: &str) -> Result<String, String> {
         let base = normalize(raw)?;
@@ -342,6 +355,7 @@ impl Runtime {
                 self.credentials.remove(id);
                 if self.active == id {
                     self.generation += 1;
+                    self.session_revision = self.session_revision.wrapping_add(1);
                 }
             }
             p.name = name.into();
@@ -379,6 +393,7 @@ impl Runtime {
         } else {
             self.credentials.remove(id);
         }
+        self.session_revision = self.session_revision.wrapping_add(1);
         Ok(())
     }
     pub fn prefs(&mut self, last: bool, remember: bool) -> Result<(), String> {
@@ -415,6 +430,7 @@ impl Runtime {
             self.active = id.into();
             self.generation += 1;
         }
+        self.session_revision = self.session_revision.wrapping_add(1);
         self.profiles.last = id.into();
         if let Some(old) = remove {
             self.remove(old)?;
@@ -478,5 +494,42 @@ mod tests {
         assert!(state.check(Some(&old_page)).is_err());
         assert!(!state.credentials.contains_key(&id));
         assert!(state.profiles.servers[0].sealed.is_empty());
+        assert!(state.page().starts_with("login.html?"));
+    }
+
+    #[test]
+    fn startup_page_routes_unauthenticated_remote_to_login_and_local_to_index() {
+        let mut state = Runtime::default();
+        state.active = LOCAL.into();
+        assert_eq!(state.page(), "index.html");
+
+        let id = state.save(None, "Cloud", "https://gw.example.com").unwrap();
+        state.active = id.clone();
+        state.generation = 1;
+        assert!(state.page().starts_with("login.html?"));
+
+        state.credentials.insert(id, Credential::default());
+        assert!(state.page().starts_with("index.html?"));
+    }
+
+    #[test]
+    fn session_revision_bumps_on_credential_base_and_server_changes() {
+        let mut state = Runtime::default();
+        let id = state.save(None, "Cloud", "https://gw.example.com").unwrap();
+        state.active = id.clone();
+        let r0 = state.session_revision;
+
+        state.credential(&id, Some(Credential { key: "sk-test".into(), ..Default::default() })).unwrap();
+        let r1 = state.session_revision;
+        assert!(r1 > r0);
+
+        state.save(Some(&id), "Cloud", "https://gw2.example.com").unwrap();
+        let r2 = state.session_revision;
+        assert!(r2 > r1);
+
+        let id2 = state.save(None, "NAS", "http://192.168.1.2:3065").unwrap();
+        state.select(&id2, None).unwrap();
+        let r3 = state.session_revision;
+        assert!(r3 > r2);
     }
 }

@@ -2396,29 +2396,6 @@ impl ProviderAdapter for BuiltinAdapter {
         adapter_for(self.0).plugin_checkin_capability()
     }
 
-    fn verification_action<'a>(
-        &'a self,
-        store: &'a AccountStore,
-        account_id: &'a str,
-        payload: &'a Value,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send + 'a>,
-    > {
-        adapter_for(self.0).verification_action(store, account_id, payload)
-    }
-
-    fn claim_verification_action<'a>(
-        &'a self,
-        store: &'a AccountStore,
-        account_id: &'a str,
-        complete: bool,
-        payload: &'a Value,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send + 'a>,
-    > {
-        adapter_for(self.0).claim_verification_action(store, account_id, complete, payload)
-    }
-
     fn admin_action<'a>(
         &'a self,
         store: &'a AccountStore,

@@ -29,6 +29,7 @@
 //! `std::sync::Mutex` 不可重入，在闭包里打日志会当场死锁。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rusqlite::{params, Connection};
@@ -68,8 +69,15 @@ pub struct Record {
     pub cost: Option<crate::server::core::model_pricing::ModelPrice>,
 }
 
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 一份索引 + 它的来历。
 pub struct Snapshot {
+    revision: u64,
     models: HashMap<String, Record>,
     /// 这份数据的生成时刻（models.dev 侧没有版本号，用抓取时刻代替）
     generated_at: i64,
@@ -80,7 +88,12 @@ pub struct Snapshot {
 impl Snapshot {
     /// 组装一份索引（`refresh` 压缩完两份官方 JSON 后调用；`source` 传 `network`）。
     pub fn new(models: HashMap<String, Record>, generated_at: i64, source: &'static str) -> Self {
-        Self { models, generated_at, source }
+        Self { revision: next_revision(), models, generated_at, source }
+    }
+
+    /// 单调递增快照版本号，供派生缓存（如参考模型联想表）做 O(1) 失效判定。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 收录的模型条数（刷新结果里的 `count`）。
@@ -187,20 +200,19 @@ fn load_builtin() -> Snapshot {
         Some(snapshot) => snapshot,
         None => {
             logging::log("[Models]", "内嵌的 models.dev 快照解析失败（模型元数据将不可用，请重新构建）");
-            Snapshot { models: HashMap::new(), generated_at: 0, source: "builtin" }
+            Snapshot { revision: next_revision(), models: HashMap::new(), generated_at: 0, source: "builtin" }
         }
     }
 }
 
 /// 用新索引整体替换内存快照（刷新成功后调用）。
 pub fn replace(snapshot: Snapshot) {
+    crate::server::core::providers::catalog::invalidate();
     let lock = SNAPSHOT.get_or_init(|| RwLock::new(None));
     match lock.write() {
         Ok(mut slot) => *slot = Some(Arc::new(snapshot)),
         Err(poisoned) => *poisoned.into_inner() = Some(Arc::new(snapshot)),
     }
-    // 只在换完之后推一次：换之前推的话，这一推作废掉的缓存可能又被按
-    // **旧**快照重建，等于白推一轮（generation 是所有派生缓存的键）。
     crate::server::core::providers::catalog::invalidate();
 }
 
@@ -257,6 +269,7 @@ pub fn parse_value(root: &Value, source: &'static str) -> Option<Snapshot> {
         .filter(|&timestamp| timestamp > 0)
         .unwrap_or_else(logging::now_ms);
     Some(Snapshot {
+        revision: next_revision(),
         models,
         generated_at,
         source,

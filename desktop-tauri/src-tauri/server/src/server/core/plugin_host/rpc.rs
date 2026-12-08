@@ -1006,14 +1006,12 @@ impl ProviderAdapter for RpcAdapter {
         Some(self.metadata().capabilities.checkin)
     }
 
-    /// 托管登录只走主程序签发的 Call（上游 v3.5.1 新增）。
     fn supports_managed_login(&self, method_index: u64) -> bool {
         self.metadata().host.options.wasm.as_ref().is_some_and(|options|
             options.allows("login.managed.v1") && options.manifest.managed_login.as_ref()
                 .is_some_and(|declaration| declaration.methods.contains(&method_index)))
     }
 
-    /// 等待真人期间仅固定执行体身份，不长期占用普通在途调用许可阻止卸载。
     fn managed_login_owner(&self) -> Option<Arc<dyn ProviderAdapter>> {
         let mut owner = self.metadata().clone();
         if owner.host.options.wasm.as_ref().is_none_or(|options| !options.allows("login.managed.v1")) { return None; }
@@ -1067,8 +1065,6 @@ impl ProviderAdapter for RpcAdapter {
         })
     }
 
-    /// 模型验证码提交只允许经主程序签发的短通道；插件不能从普通
-    /// `admin.action` 伪造账号快照与状态槽。
     fn verification_action<'a>(
         &'a self,
         store: &'a AccountStore,
@@ -1076,7 +1072,6 @@ impl ProviderAdapter for RpcAdapter {
         payload: &'a Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send + 'a>> {
         Box::pin(async move {
-            // 固定当前 host，不调用会等待切换/重选的 execution。
             let execution = self.metadata();
             let host = execution.host.clone();
             if super::host_for_provider(self.id).is_none_or(|current| !Arc::ptr_eq(&current, &host))
@@ -1087,8 +1082,7 @@ impl ProviderAdapter for RpcAdapter {
                 return host.call_wasm_verification(store, self.id, account_id, "captcha.push", payload).await
                     .map_err(|error| rpc_error(self.id, error, proto::methods::gateway::ADMIN_ACTION));
             }
-            // 仅真正原生的旧全局池兼容；旧原生只保留历史全局池，
-            // 新账号范围提交必须经新协议。
+            // 仅真正原生的旧全局池兼容；固定当前 host，不调用会等待切换/重选的 execution。
             if host.options.script || !account_id.is_empty() || !super::wasm::verification::legacy_global_allowed() {
                 return Err(GatewayError::with_status(403, "当前执行体不支持此验证码提交契约"));
             }
@@ -1100,7 +1094,6 @@ impl ProviderAdapter for RpcAdapter {
         })
     }
 
-    /// 领取验证轮询/回传：WASM 走账号短通道，旧原生走受控兼容桥。
     fn claim_verification_action<'a>(
         &'a self,
         store: &'a AccountStore,

@@ -171,10 +171,6 @@ async fn push_bound(state: &ServerState, payload: &Value) -> Result<Value, ApiEr
     let count = payload["tokens"].as_array().map_or(0, Vec::len) as u64;
     let accepted = result["accepted"].as_u64().filter(|accepted| *accepted <= count)
         .ok_or_else(|| (502, "验证码提交回执无效".into()))?;
-    crate::server::logging::log(
-        "[ZCode]",
-        &format!("验证码入池：provider={provider} account={account} 入池 {accepted} 个（共提交 {count} 个）"),
-    );
     Ok(json!({ "accepted": accepted, "provider": provider, "accountId": account }))
 }
 
@@ -196,10 +192,6 @@ async fn push_legacy(state: &ServerState, payload: &Value) -> Result<Value, ApiE
         .map_err(|error| (error.status_code, error.message))?;
     let accepted = result["accepted"].as_u64().unwrap_or(0);
     if accepted == 0 { return Err((400, "没有可入池的令牌（令牌为空或已提交）".into())); }
-    crate::server::logging::log(
-        "[ZCode]",
-        &format!("验证码入池（旧全局入口）：provider={provider} 入池 {accepted} 个"),
-    );
     // 仅旧原生客户端保留旧响应；WASM 回传从不在短通道之后等待库存查询。
     let mut response = overview(state).await;
     response["accepted"] = json!(accepted);

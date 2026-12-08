@@ -159,20 +159,6 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
         ? t('全选「{name}」', { name: current.label })
         : t('全选全部模型')
 
-  // fork 独有：反选当前可见模型（勾上的取消、没勾的勾上）。上限口径与单个
-  // Checkbox 一致，取消勾选不受上限约束 —— 超限时可用反选快速减成员。
-  const invertVisible = () => {
-    if (disabled || !models.length) return
-    const next = new Set(selected)
-    let added = 0
-    for (const choice of models) {
-      const key = routeModelKey(choice)
-      if (next.has(key)) next.delete(key)
-      else if (picked.size + added < limit) { next.add(key); added += 1 }
-    }
-    onChange([...next])
-  }
-
   return <div className='routing-model-selection'>
     <div className='routing-model-columns'>
       <aside className='routing-model-providers'>
@@ -248,10 +234,6 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
             <RouteIcon name='filter' size={12} />
             <span>{t('仅看已选')}</span>
             {selected.length > 0 ? <span className='tabular-nums'>({selected.length})</span> : null}
-          </Button>
-          <Button type='button' size='xs' variant='ghost' disabled={disabled || !models.length}
-            className='routing-picker-invert-btn' onClick={invertVisible}>
-            <span>{t('反选')}</span>
           </Button>
         </div>
 
