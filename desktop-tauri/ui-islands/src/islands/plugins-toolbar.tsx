@@ -6,6 +6,7 @@ import {
 import { PluginPageTools } from './plugins-page-tools'
 import { t } from '../i18n'
 import type { PluginViewMode } from '../../../ui-shared/plugins-store'
+import type { PluginCategoryFilter } from './plugins-rows'
 
 export type PluginSortKey = 'default' | 'installed-first' | 'downloads' | 'stars' | 'name'
 
@@ -19,12 +20,28 @@ function sortLabel(sort: PluginSortKey): string {
   }
 }
 
+/**
+ * 分类下拉框的显示文案。
+ *
+ * `web` / `agent` 是插件的**技术形态**（网页会话型 / Agent CLI 型），不是
+ * 「网页版界面 / 桌面版界面」的意思，所以文案直接用这两个词本身 —— 它们在
+ * 插件生态里是通用术语，翻译成别的词反而更难认。
+ */
+function categoryLabel(category: PluginCategoryFilter): string {
+  switch (category) {
+    case 'all': return t('全部')
+    case 'web': return t('web')
+    case 'agent': return t('agent')
+  }
+}
+
 export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   title,
   count,
   subtitle,
   search,
   sort,
+  category = 'all',
   viewMode,
   selecting,
   locked,
@@ -36,6 +53,7 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   updateDisabled,
   onSearch,
   onSort,
+  onCategory,
   onViewMode,
   onSelect,
   onUpdateAll,
@@ -52,6 +70,7 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   subtitle?: string
   search: string
   sort: PluginSortKey
+  category?: PluginCategoryFilter
   viewMode: PluginViewMode
   selecting: boolean
   locked: boolean
@@ -63,6 +82,7 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   updateDisabled: boolean
   onSearch(value: string): void
   onSort(value: PluginSortKey): void
+  onCategory(value: PluginCategoryFilter): void
   onViewMode(value: PluginViewMode): void
   onSelect(): void
   onUpdateAll(): void
@@ -92,6 +112,24 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
           aria-label={scheduledMode ? t('搜索任务插件') : t('搜索插件')}
           onValueChange={onSearch}
         />
+
+        {/* 分类筛选：只在提供商面板出现 —— 定时任务与本机采集是另外两类插件，
+            没有 web/agent 的说法（脚本类一律算 agent）。 */}
+        {!scheduledMode && !collectorMode && showProviderTools ? (
+          <Select
+            value={category}
+            onValueChange={next => { if (next) onCategory(next as PluginCategoryFilter) }}
+          >
+            <SelectTrigger className='h-[28px] w-[92px] px-2 text-xs' aria-label={t('插件分类')}>
+              <SelectValue>{categoryLabel(category)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='all'>{t('全部')}</SelectItem>
+              <SelectItem value='web'>{t('web')}</SelectItem>
+              <SelectItem value='agent'>{t('agent')}</SelectItem>
+            </SelectContent>
+          </Select>
+        ) : null}
 
         {!scheduledMode && !collectorMode && showProviderTools ? <>
           <Select value={sort} onValueChange={next => { if (next) onSort(next as PluginSortKey) }}>

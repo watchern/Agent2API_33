@@ -28,6 +28,7 @@ import { usePluginStream } from '../../../ui-shared/plugins-stream-footer'
 import { scriptOperationMatches } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
 import { filterAndSortRows, type ProviderFilterState } from './plugins-rows'
+import { showsProviderPanel } from './plugins-rail'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { usePluginsTaskData } from './plugins-scheduled-pane'
 import { usePluginsCollectorData } from './plugins-collectors-pane'
@@ -47,6 +48,7 @@ const DEFAULT_PROVIDER_FILTERS: ProviderFilterState = {
   magpieTier: 'all',
   onlyTrusted: false,
   installStatus: 'all',
+  pluginCategory: 'all',
 }
 
 type ConditionalPluginsResponse =
@@ -564,9 +566,12 @@ function PluginsPage(): React.ReactElement {
   }, [payload, mergedRailCounts.updatable, clientCollectorUpdatable])
 
   const deferredKeyword = deferredSearch.trim().toLocaleLowerCase()
+  // 分类下拉框只在提供商面板可见，筛选也跟着它走 —— 见 plugins-rail 的
+  // showsProviderPanel（gallery pane 用的是同一条判定）。
+  const categoryFilterEnabled = showsProviderPanel(rail, overviewType)
   const filteredRows = React.useMemo(
-    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy),
-    [allRows, rail, providerFilters, deferredKeyword, sortBy],
+    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled),
+    [allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled],
   )
   const streamResetKey = React.useMemo(
     () => JSON.stringify([rail, overviewType, providerFilters, deferredKeyword, sortBy]),
@@ -870,6 +875,7 @@ function PluginsPage(): React.ReactElement {
         deferredKeyword={deferredKeyword}
         deferredSearch={deferredSearch}
         sortBy={sortBy}
+        category={providerFilters.pluginCategory}
         viewMode={viewMode}
         selecting={selecting}
         selected={selected}
@@ -931,6 +937,7 @@ function PluginsPage(): React.ReactElement {
         onClientCollectorStatusChange={setClientCollectorStatus}
         onSearch={setSearch}
         onSort={setSortBy}
+        onCategory={next => updateProviderFilters({ pluginCategory: next })}
         onViewMode={setViewMode}
         onToggleSelectMode={handleToggleSelectMode}
         onChangeSelection={changeSelection}

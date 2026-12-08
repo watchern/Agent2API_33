@@ -43,6 +43,25 @@ export function normalizePluginRailKey(raw: string, remoteMode = false): PluginR
   }
 }
 
+/**
+ * 当前视角下是否**显示提供商插件面板**。
+ *
+ * 工具栏的「分类筛选（全部 / web / agent）」只在提供商面板出现 —— 定时任务
+ * 与本机采集是另外两类插件，没有 web/agent 的说法。所以「下拉框可见」与
+ * 「筛选生效」必须用同一条判定，否则会出现「能选但列表不动」或反之。
+ *
+ * 判定与 gallery pane 里 `showProvidersSection` 同源（原先写在那儿，
+ * 这里提取出来让筛选侧也能用，避免两处规则各自演化）。
+ */
+export function showsProviderPanel(
+  key: PluginRailKey,
+  overviewType: 'all' | 'providers' | 'scheduled' | 'local-collectors',
+): boolean {
+  if (key === 'providers' || key === 'error') return true
+  const isOverview = key === 'installed' || key === 'updatable'
+  return isOverview && (overviewType === 'all' || overviewType === 'providers')
+}
+
 export function pluginRailTitle(key: PluginRailKey, remoteMode = false): string {
   switch (key) {
     case 'installed': return t('已安装插件')
