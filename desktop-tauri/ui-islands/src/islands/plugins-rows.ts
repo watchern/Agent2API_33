@@ -23,57 +23,12 @@ export type ProviderEcosystemFilter = 'all' | 'agent2api' | 'magpie' | 'custom'
 export type Agent2ApiTierFilter = 'all' | 'official' | 'community'
 export type MagpieTierFilter = 'all' | 'official' | 'recommended' | 'community'
 
-/**
- * 插件分类筛选：全部 / web / agent。
- *
- * ── 分类从哪里来 ────────────────────────────────────────────
- * 两个来源，优先取前者：
- *   · 已安装的原生包：`PackSummary.providerCategory`（后端读 pack.json 的
- *     `provider_category`，camelCase 契约；缺省按 agent 算 —— 后端
- *     `ProviderCategory::default()` 就是 Agent）。
- *   · 商店条目（未安装 / 社区 / 自定义源）：`StorePlugin.category`，后端已把
- *     缺省与 `provider` 归一成 `agent`，另有 `local_collector` /
- *     `scheduled_task` 两个非提供商分类（那两类走各自的面板，不进这里）。
- *
- * 脚本类行（script-installed / script-recommended）没有分类概念，一律算
- * `agent` —— 那是定时任务脚本，不参与 web/agent 的区分。
- */
-export type PluginCategoryFilter = 'all' | 'web' | 'agent'
-
-/** 行的实际分类：web / agent / 其它（定时任务、本机采集等非提供商插件）。 */
-export type PluginRowCategory = 'web' | 'agent' | 'other'
-
-function normalizeRowCategory(raw: string | null | undefined): PluginRowCategory | null {
-  const value = (raw || '').trim().toLowerCase()
-  if (value === 'web') return 'web'
-  if (value === 'agent' || value === 'provider') return 'agent'
-  return null
-}
-
-/**
- * 从商店条目推分类。返回 null 表示「不是提供商插件」（定时任务 / 本机采集）。
- */
-export function storeItemCategory(item: StorePlugin): PluginRowCategory | null {
-  return normalizeRowCategory(item.category)
-}
-
-/**
- * 从已安装包推分类。`providerCategory` 缺省按 agent 算 —— 后端把没写
- * `provider_category` 的包当 Agent 处理，前端必须跟这条默认一致，否则
- * 「已安装」页和「商店」页对同一个包会给出不同分类。
- */
-export function packCategory(pack: PackSummary): PluginRowCategory {
-  return normalizeRowCategory(pack.providerCategory) ?? 'agent'
-}
-
 export type ProviderFilterState = {
   ecosystem: ProviderEcosystemFilter
   agent2apiTier: Agent2ApiTierFilter
   magpieTier: MagpieTierFilter
   onlyTrusted: boolean
   installStatus: PluginStatusFilter
-  /** 分类筛选（全部 / web / agent）。默认 'all'，不改变既有行为。 */
-  pluginCategory: PluginCategoryFilter
 }
 
 export type ProviderCounts = {
@@ -107,8 +62,6 @@ export type UnifiedPluginRow = (
   stars: number
   downloads: number
   searchText: string
-  /** 分类（web / agent / other）。other = 定时任务、本机采集这类非提供商插件。 */
-  category: PluginRowCategory
 }
 
 const zhCollator = new Intl.Collator('zh-CN')
@@ -262,9 +215,6 @@ export function buildUnifiedRows({
       stars: typeof entry?.stars === 'number' && Number.isFinite(entry.stars) ? entry.stars : 0,
       downloads: typeof entry?.downloads === 'number' && Number.isFinite(entry.downloads) ? entry.downloads : 0,
       searchText,
-      // 商店条目带 category 时以它为准（商店是权威目录）；没有就跟随后端
-      // 对 pack.json 的判定 —— 没写 provider_category 的包按 agent 算。
-      category: (entry ? storeItemCategory(entry) : null) ?? packCategory(pack),
     })
   }
 
@@ -295,8 +245,6 @@ export function buildUnifiedRows({
       stars: typeof item.stars === 'number' && Number.isFinite(item.stars) ? item.stars : 0,
       downloads: typeof item.downloads === 'number' && Number.isFinite(item.downloads) ? item.downloads : 0,
       searchText,
-      // 商店条目没写 category 的（老目录）按 agent 算，与后端缺省一致。
-      category: storeItemCategory(item) ?? 'agent',
     })
   }
 
@@ -333,8 +281,6 @@ export function buildUnifiedRows({
         ? pack.downloads
         : (typeof matched?.downloads === 'number' && Number.isFinite(matched.downloads) ? matched.downloads : 0),
       searchText,
-      // 脚本插件没有 web/agent 之分（那是原生提供商的分类维度），一律算 agent。
-      category: 'agent',
     })
   }
 
@@ -363,8 +309,6 @@ export function buildUnifiedRows({
       stars: typeof item.stars === 'number' && Number.isFinite(item.stars) ? item.stars : 0,
       downloads: typeof item.downloads === 'number' && Number.isFinite(item.downloads) ? item.downloads : 0,
       searchText,
-      // 同上：脚本推荐没有 web/agent 之分。
-      category: 'agent',
     })
   }
 
@@ -439,12 +383,6 @@ export function filterAndSortRows(
   filters: ProviderFilterState,
   keyword: string,
   sortBy: PluginSortKey,
-  /**
-   * 分类筛选是否生效。工具栏的分类下拉框只在提供商面板可见（下拉框不可见
-   * 时却仍在过滤，列表就会莫名其妙少东西），所以这个开关由调用方按
-   * 「面板是否可见」判定传进来 —— 见 plugins-rail 的 `showsProviderPanel`。
-   */
-  categoryFilterEnabled = true,
 ): UnifiedPluginRow[] {
   const filtered = allRows.filter(row => {
     if (rail === 'installed' && !row.installed) return false
@@ -452,11 +390,6 @@ export function filterAndSortRows(
     if (rail === 'error' && !(row.installed && row.errored)) return false
     if (rail === 'providers' && !matchesProviderFilters(row, filters)) return false
     if (rail === 'scheduled' || rail === 'local-collectors' || rail === 'client-collectors') return false
-    // 分类筛选（全部 / web / agent）放在 rail 判断**之外**：下拉框在工具栏上，
-    // 「已安装」「可更新」「异常」「插件」这几个视角都会显示它，筛选必须跟着
-    // 一起生效 —— 否则会出现「下拉框能选、列表不动」。
-    // 'other'（定时任务 / 本机采集）不是提供商，不参与 web/agent 的区分。
-    if (categoryFilterEnabled && filters.pluginCategory !== 'all' && row.category !== filters.pluginCategory) return false
     return !keyword || row.searchText.includes(keyword)
   })
   return sortRows(filtered, sortBy)

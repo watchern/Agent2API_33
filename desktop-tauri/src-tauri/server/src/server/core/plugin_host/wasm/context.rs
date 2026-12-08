@@ -14,8 +14,6 @@ pub struct Shared {
     pub callbacks: Arc<dyn GatewayCallbacks>,
     pub system_proxy_when_unset: AtomicBool,
     pub cancel: CancellationToken,
-    // 执行并发上限由 manifest 的硬上限（可选）+ 全局 runtime_capacity 承担；
-    // verification_slots 是验证码交互短通道的专用并发槽（上游 verification.slots 用）。
     pub execution_slots: Option<Arc<Semaphore>>,
     pub verification_slots: Arc<Semaphore>,
     pub(super) managed_tasks: super::managed_task::ExecutorSlot,

@@ -96,35 +96,14 @@ export function refreshCaches(validIds: Set<string>): void {
   if (touched) patch({ connections, usageInflight: inflight, selected })
 }
 
-/* ─── 连接数（实时，可配置间隔轮询）────────────────────
- * 口径与 OmniProxy 上游管理页的「连接」列一致：**此刻正在使用这个账号的请求数**
- * （一个请求在账号间轮换时计数跟着走，见后端 core::upstream::connections）。
- * 连接数走独立轻量接口（只回写各账号实时连接数，不重拉整张账号表）而不是跟着 app.js 那 20 秒一轮：连接数的全部意义就在「现在」。
- * 后端那边是进程内计数（不读盘、不出网），所以这条链路的代价足够低。 */
+/* ─── 连接数 ───────────────────────────────── */
 
 export function connectionsOf(id: string): number {
   return getStore().connections.get(id) || 0
 }
 
-/**
- * 拉一次连接数。失败静默：2 秒一次的轮询，后端不可达时 toast 会变成刷屏；
- * 且缓存保留上一轮的值比清空更贴近事实（用户看到的是「刚才还在跑」）。
- *
- * ── 数值没变就不写 store（本次改造）──────────────────────────
- * 这条链路每 2 秒跑一次，而「有请求在跑」是少数时刻：绝大多数轮次里
- * `connections` 都是同一份空表。原实现照写不误，而 store 的每次 `patch` 都会换一份
- * 新快照（`useSyncExternalStore` 按引用判「变了没」）—— 于是账号页每 2 秒整体重渲染
- * 一次，43 个账号 × 十几列的单元格全部重建，屏幕上却一个数字都没变。这里先比一遍，
- * 相同就直接返回：那 2 秒一次的「重渲染整页」在空闲时彻底消失。
- *
- * 比较口径与写入口径必须一致（都是「只放 count > 0 的项」）—— 两个 Map 的构造
- * 走的是同一段代码，所以「key 集合 + 每个值」全等都等价于「这份读数与上一份相同」。
- */
-let connectionsInFlight = false
+/** 数值不变时不通知页面，读取失败时保留上一份连接数。 */
 export async function syncConnections(): Promise<boolean> {
-  // 防重入：上一轮还没回来就跳过本轮（慢环境下定时器会堆叠出请求洪峰）
-  if (connectionsInFlight) return true
-  connectionsInFlight = true
   try {
     const data = await shared().workbuddyDesktop?.getAccountConnections?.()
     const counts = data?.counts && typeof data.counts === 'object' ? data.counts : {}
@@ -139,8 +118,6 @@ export async function syncConnections(): Promise<boolean> {
   } catch {
     // 静默：下一次轮询自然重试（与 app.js 的 refresh / syncLogsBadge 同一取舍）
     return false
-  } finally {
-    connectionsInFlight = false
   }
 }
 

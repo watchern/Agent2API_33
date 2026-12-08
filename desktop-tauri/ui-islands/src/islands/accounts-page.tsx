@@ -20,12 +20,11 @@ import { compareByDailyBurnDesc, dailyBurnRevision } from './accounts-daily-burn
 import {
   allAccounts, accountUsageRevision, accountBalanceRevision, bump, clearFilter, dismissUsageBatch,
   ensureProxyPoolOptions, failedUsageAccountIds, filterActive, findAccount, getStore, groupSortRules, groupView,
-  hiddenAccounts, installAccountsApi, normalizeProviderFilter, openBatchDialog,
-  providerSummaryList, queryAllUsage, queryFailedUsage, querySelectedUsage, cancelAllUsage, refreshList,
-  reorderQueue, seats, segmentCounts, setAllGroupsCollapsed, setAllPicked, setProviderFilter,
-  setSearchFilter, setSegmentFilter, setUsageFailedOnly, snapshot, subscribe, subscribeProxyPool,
-  syncConnections, syncGroupTotalPreference, tokenUsageOf, togglePick, usageEntryOf,
-  usageFailureStatusOf, GROUP_TOTAL_FILTERED_KEY,
+  hiddenAccounts, installAccountsApi, normalizeProviderFilter, openBatchDialog, providerSummaryList,
+  queryAllUsage, queryFailedUsage, querySelectedUsage, cancelAllUsage, refreshList, reorderQueue,
+  seats, segmentCounts, setAllGroupsCollapsed, setAllPicked, setProviderFilter, setSearchFilter,
+  setSegmentFilter, setUsageFailedOnly, snapshot, subscribe, subscribeProxyPool,
+  syncGroupTotalPreference, tokenUsageOf, usageEntryOf, usageFailureStatusOf, GROUP_TOTAL_FILTERED_KEY,
 } from './accounts-data'
 import { TableHead } from './accounts-panels'
 import {
@@ -38,13 +37,12 @@ import {
 import { bindQueueDrag, type QueueDrop } from './accounts-queue-drag'
 import { DesktopLaunchRecovery } from './accounts-desktop-recovery'
 import { AccountsDialogs } from './accounts-dialogs'
+import { UsageScheduleDialog } from './settings-usage-schedule'
 import { AccountWarmupBanner } from './accounts-warmup'
 import { HiddenAccountsDrawer, HiddenAccountsEmptyNote, HiddenAccountsEntry, type HiddenAccountsDrawerHandle } from './accounts-hidden-notice'
 import { activeGroupSortRules, manualOrderBlockedMessage } from './accounts-group-settings'
 import { Badge, Spinner } from '@ui'
 import { Alert } from '@ui'
-import { PageAutoRefresh, usePageAutoRefresh } from './page-auto-refresh'
-import { getPluginStartup, hiddenWithStartup, subscribePluginStartup } from '../../../ui-shared/plugin-startup'
 
 /** 列设置的句柄（注册在挂载后的布局 effect 里，见下方说明） */
 let colHandle: ColSettingsHandle | null = null
@@ -109,18 +107,11 @@ function AccountsPage() {
   const loaded = Boolean(snapshotData)
   const usageRevision = accountUsageRevision()
   const all = allAccounts()
-  // 插件启动态：插件未就绪的账号不参与显示与路由预演。启动完成后要重算
-  // 「未显示的账号」，所以把它列进 useMemo 的依赖。
-  const pluginStartup = React.useSyncExternalStore(subscribePluginStartup, getPluginStartup)
   const listRevision = `${accountDetailsRevision()}:${accountListSignature(all)}`
   const balanceRevision = accountBalanceRevision() + accountBalanceEventsRevision()
-  const hidden = React.useMemo(() => hiddenWithStartup(hiddenAccounts()), [snapshotData, pluginStartup])
+  const hidden = React.useMemo(() => hiddenAccounts(), [snapshotData])
   const hiddenDrawerRef = React.useRef<HiddenAccountsDrawerHandle>(null)
   const openHiddenAccounts = React.useCallback(() => hiddenDrawerRef.current?.open(), [])
-  /** 账号页连接数自动刷新的开关 + 间隔（与日志页同一套控件 + 轮询）。
-   *  只管「实时连接数」这一列：停用来后连接数不再自动更新，手动「刷新」
-   *  按钮仍走整表重载。关掉它不影响其它列。 */
-  const auto = usePageAutoRefresh('accountsAutoRefresh')
   // groups = 要渲染的（当前筛选下一条都看不见的组不留空壳）；allGroups = 全部组，
   // 拼队列与「折叠 / 展开全部」都用它
   const { groups: filteredGroups, allGroups } = React.useMemo(() => groupView(usageEntryOf, tokenUsageOf),
@@ -235,6 +226,7 @@ function AccountsPage() {
   }, [filterSignature, store.groupTotalFiltered])
   React.useEffect(() => { if (listRef.current) listRef.current.scrollTop = 0 }, [paging.page, paging.size])
   const [groupOrderOpen, setGroupOrderOpen] = React.useState(false)
+  const [usageScheduleOpen, setUsageScheduleOpen] = React.useState(false)
   const groupLocked = allGroups.length < 2 || store.filter.provider !== 'all'
   const groupUnavailableMessage = allGroups.length < 2
     ? t('只有一个提供商，无需调整顺位')
@@ -272,18 +264,6 @@ function AccountsPage() {
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
   }, [])
-
-  // 连接数自动刷新（仅账号页可见时轮询）：把改造前「写死 10 秒」的连接数轮询
-  // 换成可配置间隔（auto.ms）与开关（auto.enabled）—— 与日志页同一手法。
-  // 依赖 [auto.enabled, auto.ms]：改了开关或间隔立即重建定时器；离开页面 / 隐藏
-  // 标签页时本就不轮询（见回调里的判定），所以不把 currentPage 也列进依赖。
-  React.useEffect(() => {
-    if (!auto.enabled) return
-    const timer = window.setInterval(() => {
-      if (!document.hidden && shared().wbApp?.currentPage === 'accounts') void syncConnections()
-    }, auto.ms)
-    return () => window.clearInterval(timer)
-  }, [auto.enabled, auto.ms])
 
   // 列设置的注册必须在挂载后：按钮要插进本岛渲染出来的 `.batch-actions`，而
   // syncStaticHead 要求登记表已存在（它按 id 查配置）。用布局 effect 是为了让首屏的
@@ -481,7 +461,6 @@ function AccountsPage() {
   return (
     <>
       <Card render={<section />} className='panel account-table'>
-        <PageAutoRefresh id='accountsAutoRefresh' settings={auto} onRefresh={() => syncConnections()} />
         <DesktopLaunchRecovery />
         <div className='toolbar'>
           {/* 窄屏「筛选」入口：只在 ≤767px 显示（桌面由 CSS 隐藏）。
@@ -632,6 +611,11 @@ function AccountsPage() {
                   <span>{t('查询余额')}</span>
                 </span>
               )}
+            </Button>
+            <Button id='btn-usage-schedule' variant='outline'
+              title={t('配置余额自动查询的活跃补查、空闲降频、禁用账号与同出口错峰策略')}
+              onClick={() => setUsageScheduleOpen(true)}>
+              {t('查询调度')}
             </Button>
           </div>
         </div>
@@ -818,6 +802,7 @@ function AccountsPage() {
         />
       </Card>
       <AccountsDialogs />
+      <UsageScheduleDialog open={usageScheduleOpen} onOpenChange={setUsageScheduleOpen} />
       {groupOrderOpen ? <AccountsGroupOrder onClose={() => setGroupOrderOpen(false)} /> : null}
       <HiddenAccountsDrawer ref={hiddenDrawerRef} hidden={hidden} />
     </>

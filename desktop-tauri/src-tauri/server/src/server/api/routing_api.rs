@@ -203,21 +203,8 @@ pub(crate) fn queue_json(state: &ServerState, model: Option<String>) -> Value {
 }
 
 pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, accounts: &[Value]) -> Value {
-    // 分段计时（2026-11-12 剖析插桩）：路由预演段实测 9-21 秒，但逐段读下来
-    // 全是内存操作 —— 用这段计时把墙钟花在哪个调用上钉死。>1 秒才打。
-    let started = std::time::Instant::now();
     if let Some(group) = model.as_deref().and_then(|model| config::routing_profiles().group_for_model(model).cloned()) {
-        let group_model = group.model.clone();
-        // /api/session 已经把本轮的 accounts 传进来了，路由组分支不要再去
-        // list_visible_accounts() 重读一遍（实测那一遍约 2 秒）。
-        let result = super::routing_groups::group_queue(state, group, accounts);
-        if started.elapsed().as_millis() > 1_000 {
-            crate::server::logging::console(
-                "[Routing]",
-                &format!("路由预演（路由组 {}）耗时 {} ms", group_model, started.elapsed().as_millis()),
-            );
-        }
-        return result;
+        return super::routing_groups::group_queue(state, group);
     }
     let snapshot = config::current();
     // 候选收窄：点名了模型 → 只留「清单里有它的家」（与转发同一张家清单，
@@ -246,13 +233,11 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         .snapshot()
         .into_iter()
         .collect();
-    let connections_at = started.elapsed();
     let keys = routing::CooldownKeys::new(model.as_deref().unwrap_or(""));
     // 限制器软跳过与转发的选路同一判据（被拦的账号在面板上也是「跳过」，
     // 原因写明是限制器而不是限流 —— 两回事）
     let facts = crate::server::core::limiter::sources::facts();
     let limiter_counts = crate::server::core::limiter::counter::facts();
-    let facts_at = started.elapsed();
     let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let limiter_blocked: HashSet<String> = scoped
         .iter()
@@ -266,6 +251,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 任何会话的计时，也不该消耗下一次轮转。家内轮询的各家游标同理，所以
     // 两种轮转策略都传 `None`：面板看到的是「各家都从第 0 位起」的静态序。
     let (sunk, resting, open) = state.upstream().route_queue_facts_for(&scoped, &keys, now);
+    let rpm_used = state.upstream().rate_limiter().used_snapshot();
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
         sunk: &sunk,
@@ -276,9 +262,9 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         provider_cursors: None,
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),
+        rpm_used: Some(&rpm_used),
     };
     let plan = routing::plan_route(&scoped, &keys, &counts, &[], now, &meta);
-    let planned_at = started.elapsed();
     let entry_json = |entry: &routing::PlanEntry| {
         json!({
             "id": entry.id,
@@ -291,7 +277,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
             "priority": entry.account.get("priority").cloned().unwrap_or(Value::Null),
         })
     };
-    let result = json!({
+    json!({
         "strategy": settings.strategy.as_str(),
         "sticky": settings.sticky.as_str(),
         "priority": settings.priority.as_str(),
@@ -301,19 +287,5 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         "pickedId": plan.ordered.first().map(|entry| entry.id.clone()).unwrap_or_default(),
         "ordered": plan.ordered.iter().map(entry_json).collect::<Vec<_>>(),
         "blocked": plan.blocked.iter().map(entry_json).collect::<Vec<_>>(),
-    });
-    if started.elapsed().as_millis() > 1_000 {
-        crate::server::logging::console(
-            "[Routing]",
-            &format!(
-                "路由预演耗时 {} ms（连接数 {} ms / 限流事实 {} ms / 选路 {} ms，账号 {} 个）",
-                started.elapsed().as_millis(),
-                connections_at.as_millis(),
-                facts_at.as_millis(),
-                planned_at.as_millis(),
-                scoped.len(),
-            ),
-        );
-    }
-    result
+    })
 }

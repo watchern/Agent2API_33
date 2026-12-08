@@ -103,6 +103,7 @@ pub mod debug_traffic;
 pub mod degrade;
 pub mod egress;
 pub mod endpoints;
+pub mod fingerprint;
 pub mod growth_scheduler;
 pub mod import_ccswitch;
 pub mod import_zcode_switch;
@@ -145,6 +146,7 @@ pub mod scheduled_tasks;
 // 布局的合法形状由前端 `ui/sidebar-layout.js` 拥有，后端只当不透明文档，
 // 见该模块头
 pub mod sidebar_layout;
+pub mod stream_keepalive;
 // 工具服务（「工具服务」页）：网络搜索 / 视觉分析的上游配置、运行时编排与
 // 本机接入。三种对外协议（Skill / MCP / API）共享同一份上游配置，见该模块头
 pub mod tool_services;
@@ -155,9 +157,8 @@ pub mod task_state;
 /// Trae 历史模型 ID（`-solo` / `-solo-max`）的一次性清理：见模块头。
 pub(crate) mod trae_model_ids;
 pub mod update;
-/// 插件声明的上游客户端版本同步（beta.6 schema 的 upstream_version 类型依赖）。
-pub mod upstream_versions;
 pub mod upstream;
+pub mod upstream_versions;
 pub(crate) mod user_agent;
 pub mod usage_query;
 pub mod usage_records;

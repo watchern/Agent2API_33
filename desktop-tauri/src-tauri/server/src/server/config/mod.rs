@@ -91,6 +91,7 @@ mod sanitize_config;
 pub(crate) mod sql;
 mod types;
 mod update_policy;
+pub(crate) mod usage_schedule;
 
 pub use account_sort::{
     account_sort_settings, save_account_sort, validate_account_sort, AccountSortRule, AccountSortSettings,
@@ -113,6 +114,10 @@ pub use types::*;
 pub use update_policy::{
     set_update_channels, update_beta, update_channels, UpdateChannels, UpdateChannelsPatch,
     KEY_UPDATE_STABLE,
+};
+pub use usage_schedule::{
+    set_usage_schedule, usage_schedule_settings, DisabledAccountScheduleMode, UsageSchedulePatch,
+    UsageScheduleSettings, KEY_USAGE_SCHEDULE,
 };
 pub(crate) use update_policy::{sync_installed_update_channel, KEY_INSTALLED_UPDATE_VERSION};
 
@@ -171,6 +176,8 @@ pub struct RuntimeConfig {
     /// 请求就生效，不重启进程），解析一次存下来最省事。默认开，见
     /// `KEY_IMAGE_COMPRESS_ENABLED` 的取舍说明。
     image_compress: ImageCompressSettings,
+    /// 余额自动查询全局调度策略（设置页「网关 → 余额自动查询调度」与账号页快捷入口）。
+    usage_schedule: UsageScheduleSettings,
     /// 账号路由的策略 / 粘性 / 退避 / 垫底 / 熔断（账号页「路由」区域）。
     ///
     /// 与 timeouts 同一理由：转发层**每次选路**都要取它（改完设置下一个
@@ -593,6 +600,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
     let queue = queue_from(&raw);
     let captcha_pool = captcha_pool_from(&raw);
     let image_compress = image_compress_from(&raw);
+    let usage_schedule = usage_schedule::from_raw(&raw);
     let routing = routing_from(&raw);
     RuntimeConfig {
         // 文件里有就用文件的，否则环境变量兜底（对应 `if (config.apiKey && !opts.apiKey)`）。
@@ -614,6 +622,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         queue,
         captcha_pool,
         image_compress,
+        usage_schedule,
         routing,
         routing_profiles: routing_profiles::from_raw(&raw),
         compact_routes: compact_routes::from_raw(&raw),
@@ -1612,6 +1621,9 @@ pub(crate) fn update_raw_field_with(key: &str, mutate: impl FnOnce(&mut Value)) 
         if key == account_sort::KEY_ACCOUNT_SORT {
             config.account_sort = account_sort::from_raw(&config.raw);
         }
+        if key == usage_schedule::KEY_USAGE_SCHEDULE {
+            config.usage_schedule = usage_schedule::from_raw(&config.raw);
+        }
     })
 }
 
@@ -1808,6 +1820,54 @@ pub fn set_timeouts(patch: TimeoutPatch) -> bool {
         }
         config.timeouts = next;
     })
+}
+
+/// 下游流式连接是否启用心跳保活（默认开）。
+pub fn stream_keepalive_enabled() -> bool {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    })
+    .unwrap_or(true)
+}
+
+/// 心跳间隔（秒，夹在合法范围内）。
+pub fn stream_keepalive_seconds() -> i64 {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_SECONDS)
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+            .clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS)
+    })
+    .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+}
+
+/// 启用时返回心跳间隔，未启用返回 None。
+pub fn stream_keepalive_interval() -> Option<std::time::Duration> {
+    stream_keepalive_enabled()
+        .then(|| std::time::Duration::from_secs(stream_keepalive_seconds() as u64))
+}
+
+/// 一次原子写入心跳保活的开关与/或间隔；`None` 表示该项不动。返回是否写盘成功。
+pub fn set_stream_keepalive(enabled: Option<bool>, seconds: Option<i64>) -> bool {
+    let clamped = seconds.map(|value| value.clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS));
+    update_raw_fields(move |raw| {
+        if let Some(enabled) = enabled {
+            raw.insert(KEY_STREAM_KEEPALIVE_ENABLED.to_string(), Value::Bool(enabled));
+        }
+        if let Some(seconds) = clamped {
+            raw.insert(KEY_STREAM_KEEPALIVE_SECONDS.to_string(), Value::from(seconds));
+        }
+    })
+}
+
+pub fn set_stream_keepalive_enabled(enabled: bool) -> bool {
+    set_stream_keepalive(Some(enabled), None)
+}
+
+pub fn set_stream_keepalive_seconds(seconds: i64) -> bool {
+    set_stream_keepalive(None, Some(seconds))
 }
 
 // ─── 排队等待（queueMaxWaits / queueWaitSeconds）──────────────

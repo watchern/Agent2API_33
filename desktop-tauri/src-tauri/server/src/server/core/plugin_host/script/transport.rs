@@ -22,91 +22,6 @@ fn cancellation() -> proto::WireError {
     proto::WireError::with_code("脚本上游请求已取消", proto::WireError::ABORTED)
 }
 
-/// 上游限流（429）的退避重试次数。
-///
-/// ── 为什么需要它 ─────────────────────────────────────────────
-/// 边缘节点（阿里云 ESA 这类 WAF）按 IP + 频率限流，命中时返回 **429 +
-/// `Retry-After` + 空响应体**。插件侧把「空体」一律当成「上游响应不是
-/// JSON」，于是限流被报成协议错误 —— 用户看到的是「套餐探测：上游响应
-/// 不是 JSON」，完全指不到真实原因。
-///
-/// 插件一次业务动作会并发打好几个请求到同一个域名（探测 / 营销 / 上报 /
-/// 目录 / 余额各一条），**自己就能把自己撞进限流**。所以退避重试放在出网
-/// 这一层最合适：等上游给的秒数再试，通常就能过。
-const RATE_LIMIT_RETRIES: usize = 2;
-
-/// 单次退避的上限。`Retry-After` 可能给几十秒，插件侧等不了那么久。
-const RATE_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(3);
-
-/// 读上游给的 `Retry-After`（秒数）。缺失或非法按 1 秒算。
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
-    let seconds = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 30);
-    Duration::from_secs(seconds).min(RATE_LIMIT_BACKOFF_MAX)
-}
-
-/// 退避抖动（0–400 毫秒）。
-///
-/// 并发的几条请求会同时撞限流、同时退避、同时重试 —— 不加抖动就还是同一
-/// 拍再撞一次。抖动把这个「同拍」打散。
-fn backoff_jitter() -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.subsec_nanos())
-        .unwrap_or(0);
-    Duration::from_millis(u64::from(nanos % 400))
-}
-
-/// 插件运行时出网用的候选地址。
-///
-/// ── 为什么要换地址 ────────────────────────────────────────────
-/// 宿主自己的仓库文件读取早就走 jsDelivr 了，但**插件在运行时自己拼出来的
-/// 地址**（模型目录、官方配置、索引文件……）仍然直打 `raw.githubusercontent.com`。
-/// 该域在部分网络里是连不上的（TCP 直接被重置，不是超时），插件拿不到数据
-/// 就会把整条链路报成失败 —— 例如 ZCode 国际版插件的模型清单取不到，
-/// `catalog.refresh` 整个失败，账号一条模型都注册不上。
-///
-/// ── 换地址的边界 ──────────────────────────────────────────────
-/// 只对**只读**（GET / HEAD）、**无请求体**、**不带凭证头**的请求换地址 ——
-/// 账号令牌绝不经过第三方加速站。非 GitHub 域一律原样访问。
-async fn plugin_targets(
-    url: &url::Url,
-    method: &reqwest::Method,
-    headers: &[(String, String)],
-    has_body: bool,
-) -> Vec<url::Url> {
-    let read_only = *method == reqwest::Method::GET || *method == reqwest::Method::HEAD;
-    let credentialed = headers.iter().any(|(name, _)| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "authorization" | "cookie" | "proxy-authorization" | "x-api-key" | "api-key"
-        )
-    });
-    if has_body || !read_only || credentialed {
-        return vec![url.clone()];
-    }
-    // 非 GitHub 资源地址没有替身：换地址只针对 GitHub 域。
-    if !crate::server::core::update::jsdelivr::is_github_resource(url.as_str()) {
-        return vec![url.clone()];
-    }
-    // 线路选择在后台测速，当前请求不等它（测速最坏要 5 秒，挡住插件出网
-    // 就是挡住首包）。没有结论时用默认线路 fastly —— 本机实测可用。
-    crate::server::core::update::jsdelivr::ensure_in_background();
-    let mut targets = Vec::new();
-    // 官方地址优先，连不上再退到 jsDelivr 线路。
-    targets.push(url.clone());
-    if let Some(cdn) = crate::server::core::update::jsdelivr::raw_cdn(url.as_str()) {
-        if let Ok(parsed) = url::Url::parse(&cdn) {
-            targets.push(parsed);
-        }
-    }
-    targets
-}
-
 pub fn resolve_proxy(params: &Value) -> Result<Value, proto::WireError> {
     let proxy = match resolve_account_proxy(params.get("config")) {
         Some(ProxyResolution::Resolved(proxy)) => Some(proxy),
@@ -206,6 +121,7 @@ async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<re
     deadline.check()?;
     let method = reqwest::Method::from_bytes(params["method"].as_str().unwrap_or("GET").as_bytes())
         .map_err(|_| error("脚本请求方法无效"))?;
+    let mut request = client.request(method, url.clone());
     let multipart = matches!(body, Some(RequestBody::Multipart(_)));
     let mut sent_headers = Vec::new();
     if let Some(headers) = params["headers"].as_object() {
@@ -225,27 +141,24 @@ async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<re
                 continue;
             }
             if let Some(value) = value.as_str() {
+                request = request.header(key, value);
                 sent_headers.push((key.clone(), value.to_string()));
             }
         }
     }
     let capture = params["trace"].as_str().and_then(super::trace::find);
     let mut sent_body = Value::Null;
-    // 请求体先存着，等确定发往哪个候选地址时再挂上去 —— multipart 的表单流
-    // 是一次性的，只能用一次，所以它不进重试也不进候选切换。
-    let mut body_bytes: Option<bytes::Bytes> = None;
-    let mut body_form: Option<reqwest::multipart::Form> = None;
     if let Some(body) = body {
-        match body {
+        request = match body {
             // 资源承载的正文在调试开启时同样留痕；未开启不解析，避免额外复制。
             RequestBody::Bytes(bytes) => {
                 if capture.is_some() {
                     sent_body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 }
-                body_bytes = Some(bytes);
+                request.body(bytes)
             }
-            RequestBody::Multipart(form) => body_form = Some(form),
-        }
+            RequestBody::Multipart(form) => request.multipart(form),
+        };
     } else if let Some(body) = params["body"].as_str() {
         if body.len() > 120 * 1024 * 1024 {
             return Err(error("脚本请求体过大"));
@@ -257,103 +170,42 @@ async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<re
         if capture.is_some() {
             sent_body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         }
-        // base64 解码得到 Vec<u8>，而 body_bytes 统一存 bytes::Bytes（可廉价 clone
-        // 供多候选地址重试复用）——显式转换，避免合并遗留的类型不匹配。
-        body_bytes = Some(bytes::Bytes::from(bytes));
+        request = request.body(bytes);
     }
     deadline.check()?;
+    if let Some(capture) = &capture {
+        capture.reset_request(
+            url.as_str(),
+            params["provider"].as_str().unwrap_or(""),
+            &sent_headers,
+            &sent_body,
+        );
+    }
     let handle = lifecycle::register(params, deadline, capture.clone(), sensitive, system_proxy_when_unset)?;
     let download = &handle.download;
     let mut guard = download.wait(download.response.lock()).await?;
     let timeout = crate::server::config::timeout_settings()
         .headers_ms()
         .clamp(1000, 600_000);
-    // 候选地址：GitHub 资源在官方地址连不上时改走 jsDelivr 线路（只读、无凭证
-    // 头的请求才换 —— 账号令牌绝不经过第三方加速站）。
-    let has_body = body_bytes.is_some() || body_form.is_some();
-    let targets = plugin_targets(&url, &method, &sent_headers, has_body).await;
-    let mut opened: Option<reqwest::Response> = None;
-    let mut last_failure: Option<String> = None;
-    // multipart 的请求体是一次性的（拼出来的流不能重放），那种情况
-    // 不做退避重试；字节体和空体都可以重放。
-    let retryable = body_form.is_none();
-    'targets: for (index, target) in targets.iter().enumerate() {
-        for attempt in 0..=RATE_LIMIT_RETRIES {
-            let mut request = client.request(method.clone(), target.clone());
-            for (key, value) in &sent_headers {
-                request = request.header(key, value.as_str());
+    let response = download.wait(tokio::time::timeout(Duration::from_millis(timeout), request.send())).await?
+        .map_err(|_| {
+            if let Some(trace) = &download.usage_trace {
+                trace.failed(crate::server::core::usage_query::network::FailureKind::RequestTimeout,
+                    "连接或等待响应头超时");
             }
-            if let Some(bytes) = &body_bytes {
-                request = request.body(bytes.clone());
-            } else if let Some(form) = body_form.take() {
-                request = request.multipart(form);
+            proto::WireError::with_code("脚本上游连接等待超时", "timeout")
+        })?
+        .map_err(|failure| {
+            if let (Some(trace), Some(kind)) = (&download.usage_trace,
+                crate::server::core::usage_query::network::classify(&failure, false)) {
+                trace.failed(kind, &egress::describe_error_detail(&failure));
             }
-            if let Some(capture) = &capture {
-                capture.reset_request(
-                    target.as_str(),
-                    params["provider"].as_str().unwrap_or(""),
-                    &sent_headers,
-                    &sent_body,
-                );
-            }
-            // 超时与连接失败分开归类：前者是「等响应头等太久」，后者是
-            // reqwest 的连接/传输错误。归类要拿到原始的 reqwest::Error，
-            // 所以这一层只把超时翻成 WireError，连接错误留给下一段处理。
-            let outcome = download.wait(
-                tokio::time::timeout(Duration::from_millis(timeout), request.send()),
-            ).await?
-                .map_err(|_| {
-                    if let Some(trace) = &download.usage_trace {
-                        trace.failed(crate::server::core::usage_query::network::FailureKind::RequestTimeout,
-                            "连接或等待响应头超时");
-                    }
-                    proto::WireError::with_code("脚本上游连接等待超时", "timeout")
-                })?;
-            let response = match outcome {
-                Ok(response) => response,
-                Err(failure) => {
-                    let detail = egress::describe_error_detail(&failure);
-                    if let (Some(trace), Some(kind)) = (&download.usage_trace,
-                        crate::server::core::usage_query::network::classify(&failure, false)) {
-                        trace.failed(kind, &detail);
-                    }
-                    last_failure = Some(if sensitive {
-                        "受控账号服务器连接失败".to_string()
-                    } else {
-                        detail
-                    });
-                    break;
-                }
-            };
-            // 429 = 上游边缘节点限流，请求没被转发到业务逻辑，重试是安全的。
-            // 按它给的 `Retry-After` 等一等再试。
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && retryable
-                && attempt < RATE_LIMIT_RETRIES
-            {
-                let wait = retry_after(response.headers()) + backoff_jitter();
-                drop(response);
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            opened = Some(response);
-            break;
-        }
-        if opened.is_some() {
-            break 'targets;
-        }
-        if index + 1 >= targets.len() {
-            break 'targets;
-        }
-    }
-    let response = match opened {
-        Some(response) => response,
-        None => {
-            let detail = last_failure.unwrap_or_else(|| "脚本上游请求失败".to_string());
-            return Err(error(detail));
-        }
-    };
+            if sensitive { error("受控账号服务器连接失败") } else { error(egress::describe_error_detail(&failure)) }
+        })?;
     if let Some(trace) = &download.usage_trace { trace.response(response.status().as_u16()); }
+    if let Some(trace_id) = params["trace"].as_str() {
+        super::trace::note_upstream_request_id(trace_id, response.headers());
+    }
     if let Some(capture) = &capture {
         capture.attach_response(response.status().as_u16(), response.headers());
     }

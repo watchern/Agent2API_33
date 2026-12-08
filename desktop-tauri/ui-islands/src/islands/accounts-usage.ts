@@ -180,8 +180,6 @@ async function readBalancesSnapshot(): Promise<boolean> {
     }
     applyUsageTasks(data?.queries)
     if (!applied) return tokenApplied
-    // 余额读数里没有明细（credits）的老账号补查一次：明细缺失会让账号页
-    // 的「积分明细」空着，而余额本身是有值的 —— 只补明细，不改余额结论。
     void repairStaleDetail()
     return true
   } catch {

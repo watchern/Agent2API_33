@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -37,10 +37,7 @@ enum HiddenReason {
     ReplacedByTemplate,
 }
 
-/// `scripts` 是**一次性读全量**的 provider 状态表（见
-/// [`crate::server::core::plugin_host::script::provider_states`]）——账号列表是
-/// 首屏热路径，逐个 provider 重读 registry.json 会把磁盘读放大成 N 次。
-fn reason_of(provider: &str, registry: &PackRegistry, scripts: &HashMap<String, &'static str>) -> HiddenReason {
+fn reason_of(provider: &str, registry: &PackRegistry) -> HiddenReason {
     if providers::availability::is_replaced_by_template(provider) {
         return HiddenReason::ReplacedByTemplate;
     }
@@ -54,7 +51,7 @@ fn reason_of(provider: &str, registry: &PackRegistry, scripts: &HashMap<String, 
             _ => HiddenReason::NotLoaded,
         };
     }
-    if let Some(state) = scripts.get(provider).copied() {
+    if let Some(state) = crate::server::core::plugin_host::script::provider_state(provider) {
         return match state {
             "pack_disabled" => HiddenReason::PackDisabled,
             "provider_disabled" => HiddenReason::ProviderDisabled,
@@ -100,16 +97,14 @@ pub(super) fn summary(counts: BTreeMap<String, usize>) -> Value {
     let total = counts.values().sum::<usize>();
     let mut details = Vec::with_capacity(counts.len());
     if !counts.is_empty() {
-        // 两份注册表各读一次，别在循环里逐 provider 重读磁盘。
         let registry = PackRegistry::load();
-        let scripts = crate::server::core::plugin_host::script::provider_states();
         for (provider, count) in &counts {
             let state = startup::provider(provider);
             let mut row = json!({
                 "id": provider,
                 "label": providers::label_of(provider),
                 "count": count,
-                "reason": reason_of(provider, &registry, &scripts),
+                "reason": reason_of(provider, &registry),
                 "packId": state.as_ref().map(|state| &state.pack_id),
                 "startup": state.as_ref().map(|state| &state.startup),
             });

@@ -27,8 +27,6 @@ fn notify_revoked(entries: Vec<Arc<Entry>>) {
     for entry in entries { entry.revoked.cancel(); }
 }
 
-/// 本机会话来源：desktop.launch 用它把「凭证读写授权」绑定到当前管理会话，
-/// 会话一旦撤销 / 过期，正在进行的凭证准备立即失效。
 #[derive(Clone)]
 pub(crate) struct Source {
     digest: String,

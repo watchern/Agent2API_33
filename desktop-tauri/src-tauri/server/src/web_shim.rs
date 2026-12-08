@@ -45,7 +45,7 @@
 pub fn shim_js() -> &'static str {
     r#"(function () {
   'use strict';
-  // 桌面远端模式只借用浏览器端登录和文件流程；传输与凭证仍由绑定目标的桌面壳管理。
+  // 桌面远端模式使用原生桌面壳的登录窗口与传输能力，只借用网页端文件导出与服务端更新接口。
   var desktop = window.workbuddyDesktop && window.workbuddyDesktop.target ? window.workbuddyDesktop : null;
   var gatewayLocation = desktop ? new URL(desktop.target.base) : window.location;
 
@@ -1348,13 +1348,33 @@ pub fn shim_js() -> &'static str {
     cancel_update: function () { return call('POST', '/api/update/cancel', {}); },
     backend_status: async function () {
       var controller = typeof AbortController === 'function' ? new AbortController() : null;
-      var timer = controller ? setTimeout(function () { controller.abort(); }, 4000) : null;
+      var timer = controller ? setTimeout(function () { controller.abort(); }, 10000) : null;
       try {
         var resp = await fetch('/health', {
           cache: 'no-store',
           headers: { 'Accept': 'application/json' },
           signal: controller ? controller.signal : undefined,
         });
+        if (resp.status === 404) {
+          // 兼容拆端口部署的旧版服务端或未转发 /health 的反代：回退探同源免鉴权面板状态端点
+          var fallback = await fetch('/api/panel/status', {
+            cache: 'no-store',
+            headers: { 'Accept': 'application/json' },
+            signal: controller ? controller.signal : undefined,
+          });
+          if (!fallback.ok) {
+            emitNetworkStatus(false, 'HTTP ' + fallback.status);
+            return { ready: false, phase: 'offline', port: null, portFromEnv: false, failure: null };
+          }
+          var fallbackPayload = await fallback.json().catch(function () { return null; });
+          var panelData = fallbackPayload && fallbackPayload.success === true ? fallbackPayload.data : null;
+          if (!panelData || typeof panelData.registered !== 'boolean') {
+            emitNetworkStatus(false, '健康检查响应异常');
+            return { ready: false, phase: 'offline', port: null, portFromEnv: false, failure: null };
+          }
+          emitNetworkStatus(true);
+          return { ready: true, phase: 'ready', port: null, portFromEnv: false, failure: null };
+        }
         if (!resp.ok) {
           emitNetworkStatus(false, 'HTTP ' + resp.status);
           return { ready: false, phase: 'offline', port: null, portFromEnv: false, failure: null };
@@ -2065,6 +2085,11 @@ pub fn shim_js() -> &'static str {
     // 结论失败也返回 2xx —— 上游的错误在返回值的 status / error 里
     testModel: function (payload, selectedKey) { return httpCall('POST', '/api/models/test', payload || {}, false, String(selectedKey || '')); },
     getModelApiKeys: function () { return call('GET', '/api/model-access/keys'); },
+    // 模型行为指纹检测：参考库状态 / 拉取更新 / 生成探针 / 本地比对评分
+    getFingerprintStatus: function () { return call('GET', '/api/models/fingerprint/status'); },
+    refreshFingerprintBank: function () { return call('POST', '/api/models/fingerprint/refresh', {}); },
+    generateFingerprintChallenges: function (payload) { return call('POST', '/api/models/fingerprint/challenges', payload || {}); },
+    analyzeFingerprint: function (payload) { return call('POST', '/api/models/fingerprint/analyze', payload || {}); },
 
     // ── 网关 API Key（多把）──
     getKeys: function () { return call('GET', '/api/keys'); },
@@ -2114,6 +2139,12 @@ pub fn shim_js() -> &'static str {
       if (Object.prototype.hasOwnProperty.call(payload, 'proxy')) body.proxy = payload.proxy;
       if (Object.prototype.hasOwnProperty.call(payload, 'maxConcurrent')) {
         body.maxConcurrent = payload.maxConcurrent;
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'maxRpm')) {
+        body.maxRpm = payload.maxRpm;
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'rpmWaitSeconds')) {
+        body.rpmWaitSeconds = payload.rpmWaitSeconds;
       }
       if (Object.prototype.hasOwnProperty.call(payload, 'usageQuery')) body.usageQuery = payload.usageQuery;
       if (Object.prototype.hasOwnProperty.call(payload, 'limiterGroups')) body.limiterGroups = payload.limiterGroups;
@@ -2411,9 +2442,6 @@ pub fn shim_js() -> &'static str {
     // 「软件更新」的出网线路（null = 直连）：与桌面 bridge 对齐，面板下拉读写
     getUpdateProxy: function () { return call('GET', '/api/update/proxy'); },
     setUpdateProxy: function (payload) { return call('POST', '/api/update/proxy', payload); },
-    // 进入插件 / 更新页时先并发测速 jsDelivr 三条线路（与桌面 bridge 成对）
-    probeJsdelivr: function () { return call('POST', '/api/update/jsdelivr/probe'); },
-    getJsdelivrStatus: function () { return call('GET', '/api/update/jsdelivr'); },
     // 「加入 beta 版」：读只报 {enabled}，写传 {enabled: true|false}（与桌面 bridge
     // 逐字同形 —— 两侧接口名与签名必须一致，界面代码零改动地跑在两边）
     getUpdateBeta: function () { return call('GET', '/api/update/beta'); },
@@ -2692,6 +2720,8 @@ pub fn shim_js() -> &'static str {
     // ── 上游请求超时（四项）──
     getTimeouts: function () { return call('GET', '/api/timeouts'); },
     saveTimeouts: function (patch) { return call('PUT', '/api/timeouts', patch); },
+    getStreamKeepalive: function () { return call('GET', '/api/stream-keepalive'); },
+    saveStreamKeepalive: function (patch) { return call('PUT', '/api/stream-keepalive', patch); },
     // ── 排队等待（次数 / 单次秒数）──
     getQueue: function () { return call('GET', '/api/queue'); },
     saveQueue: function (patch) { return call('PUT', '/api/queue', patch); },
@@ -2699,6 +2729,9 @@ pub fn shim_js() -> &'static str {
     // 与桌面桥（src/bridge.rs 的 getImageCompress / saveImageCompress）逐字同形。
     getImageCompress: function () { return call('GET', '/api/image-compress'); },
     saveImageCompress: function (patch) { return call('PUT', '/api/image-compress', patch); },
+    // ── 余额自动查询调度策略 ──
+    getUsageSchedule: function () { return call('GET', '/api/usage-schedule'); },
+    saveUsageSchedule: function (patch) { return call('PUT', '/api/usage-schedule', patch); },
     // ── 验证码令牌池（ZCode 活动套餐通道的补货节奏）──
     getCaptchaPool: function () { return call('GET', '/api/zcode/captcha-pool'); },
     saveCaptchaPool: function (patch) { return call('PUT', '/api/zcode/captcha-pool', patch); },
@@ -2798,8 +2831,7 @@ pub fn shim_js() -> &'static str {
   };
 
   if (desktop) {
-    ['startLogin', 'startAutoclawOauthLogin', 'cancelLogin', 'getLoginState', 'onLoginState', 'onLoginProgress',
-      'exportLogs', 'exportAccounts', 'exportAccountFiles', 'importAccounts',
+    ['exportLogs', 'exportAccounts', 'exportAccountFiles', 'importAccounts',
       'getSystemInfo', 'cloudSyncUpload', 'cloudSyncDownload', 'importCloudSyncKey',
       'checkUpdate', 'downloadUpdate', 'updateProgress', 'cancelUpdate', 'runInstaller',
       'installUpdate', 'startSystemdUpdate', 'startWindowsServiceUpdate', 'restartService'].forEach(function (name) { desktop[name] = webApi[name]; });

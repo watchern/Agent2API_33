@@ -370,89 +370,6 @@ pub fn is_reserved(key: &str) -> bool {
 /// `NULL` = 这一家没上报（旧行 / 不提供该读数），0 = 确实零消耗；用 0 兜底会
 /// 把「没读到」画成「花了 0 积分」，比缺一列更难排查。
 ///
-/// ── 版本 33-35：上游 3.6.0 新特性 ────────────────────────────
-/// v33 = `schema_task_plugins.sql`（定时任务插件体系）、
-/// v34 = `schema_privacy_redaction.sql`（隐私脱敏）、
-/// v35 = `schema_local_direct.sql`（本机直连采集）。这三条来自上游 beta 线。
-///
-/// ── 版本 36-38：上游 3.6.1 新特性 ────────────────────────────
-/// v36 = `local_direct_v36::migrate_local_direct_antigravity`（本机直连的
-/// Antigravity 账号归属）、v37 = `schema_request_protocol.sql`（请求协议列）、
-/// v38 = `schema_api_key_usage.sql`（API Key 用量列）。来自上游 3.6.1 正式版。
-///
-/// ── 版本 39：logs 补 (level, id DESC) 索引（[`schema_logs_level`]）────
-/// 未读失败角标的水位查询（WHERE level='error' ORDER BY id DESC LIMIT 1，
-/// 管理面板 20 秒一轮）在百万行日志表上无索引即全表扫（实测 ~5 秒），且
-/// 扫描期间单连接互斥把余额查询/账号列表全部排到 6-10 秒后——账号页余额
-/// 查询因此批量超时。见 schema_logs_level.sql 的头部说明。
-///
-/// **编号为什么往后挪**：这条迁移原本占 v30，合入上游 3.5.1 时挪到 v33，
-/// 合入上游 3.6.0 时挪到 36，如今合入上游 3.6.1 时 v36-v38 又被上游占用，
-/// 于是再顺延到 39。迁移按 `PRAGMA user_version` 逐版本执行、每个版本只跑
-/// 一次，`CREATE INDEX IF NOT EXISTS` 幂等，已经建过索引的库重跑无害；停在
-/// 更早版本的库会依次跑完全部版本。
-///
-/// 但**同号不同义**的代价不止索引这一条：上游 v30 的「加 diagnostics 列」
-/// 对停在 30 的本 fork 旧版库是**整段没跑过**的。那一条由 v40 兜底
-/// （见下面的 v40 段）。
-/// ── 版本 40：补齐 v30 撞号漏掉的 `account_usage_records.diagnostics` 列 ──
-/// 上游 v30 是 `ALTER TABLE account_usage_records ADD COLUMN diagnostics TEXT`，
-/// 而本 fork 的 v30 曾是「logs 补 (level, id DESC) 索引」——**同一个版本号在
-/// 两条谱系里含义不同**。迁移按 `PRAGMA user_version` 逐版本推进、每个版本只跑
-/// 一次，于是：
-///   · 从**本 fork 旧版**（user_version 已是 30）升上来 → v30 永不执行 ⇒
-///     `account_usage_records` 永远缺 `diagnostics` 列。而
-///     `core::usage_records` 的 `RECORD_COLUMNS` 已经带上了这一列（上游
-///     v3.5.1 的用量诊断读数就存在它里面），于是每一次余额查询都报
-///     「no such column: diagnostics」—— 整条账号页余额链路瘫掉。
-///   · 从**上游 3.5.1 / 3.6.0 / 3.6.1** 升上来 → v30 已经是「加 diagnostics 列」，不缺。
-///
-/// 所以这一版做的是**幂等补列**：先查 `PRAGMA table_info` 看列在不在，
-/// 不在才 ALTER。已在的库（上游谱系 / 全新库）跑它等于空操作。
-///
-/// 为什么不用「把上游 v30 挪到 40、本 fork 的索引挪回 30」：上游的
-/// user_version 已经推进到 38，它的 v30-v38 语义对**已经在 38 的库**是
-/// 既成事实；改编号会让那些库跳过本该跑的迁移。只能往后加补偿版本。
-///
-/// 为什么不用 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`：SQLite 不支持这个
-/// 语法（`ADD COLUMN` 只有裸形式），重复执行会报 "duplicate column name"。
-/// 幂等只能靠「先查列、再决定加不加」。
-///
-/// 顺带把上游 v32 的 `cost_usd` / `cache_creation_tokens` / `unpriced_requests`
-/// 一并按同样的方式兜住：那几条也是 `ALTER TABLE ADD COLUMN`（非幂等），
-/// 撞号同样可能让它们对某些库整段没跑过。
-///
-/// ── 版本 41：补齐 v33/v34 撞号漏掉的任务插件表与隐私脱敏列 ──
-/// 合入上游 3.6.0 时 v33-v35 被上游新特性占用（任务插件 / 隐私脱敏 /
-/// 本机直连），fork 自己的 logs 索引与补列迁移顺延到 36、37。但**本 fork
-/// 旧版**的 v33/v34 曾是「logs 索引」和「补列」——从那条谱系升上来的库
-/// user_version 已经到 34，于是：
-///   · v33（`schema_task_plugins.sql`：task_plugins / task_jobs /
-///     task_job_runs 三表 + 索引）永不执行 ⇒ 定时任务插件每 5 秒报
-///     `no such table: task_jobs`，功能整块失效；
-///   · v34（`schema_privacy_redaction.sql`：requests.privacy_hits 列）
-///     永不执行 ⇒ 请求统计查询报 `no such column: privacy_hits`；
-///   · v35 的本机直连表反而跑到了（它的号在本 fork 旧谱系里没占过）。
-///
-/// 这一版与 v40 同一套手法：CREATE 语句用 `IF NOT EXISTS` 整段重放（幂等），
-/// 两条裸 ALTER（`privacy_hits` / `origin`）用 [`table_has_column`] 逐列守门
-/// 后再补。上游谱系 / 全新库跑它等于空操作。建表脚本见
-/// `schema_upstream_v33_v35_backfill.sql`。
-///
-/// ── 版本 42：补齐 v36-v38 撞号漏掉的本机直连归正 / 请求协议列 / API Key 用量表 ──
-/// 合入上游 3.6.1 时 v36-v38 又被上游新特性占用（本机直连 Antigravity 归属 /
-/// 请求协议 / API Key 用量），fork 自己的 logs 索引、补列、task 补偿顺延到
-/// 39-41。但**本 fork 旧版**（3.6.1-beta-0/1）的 v36-v38 曾是「logs 索引 /
-/// 补列 / task 三表补偿」——从那条谱系升上来的库 user_version 已经到 37/38，
-/// 于是：
-///   · v36 的数据归正（`local_direct_v36::migrate_local_direct_antigravity`）不跑；
-///   · v37 的 `client_protocol` / `upstream_protocol` 两列不跑 ⇒ 请求详情按
-///     新协议读列时报 `no such column`；
-///   · v38 的 `api_key_usage_events` 表与索引不跑 ⇒ API Key 用量统计整块失效。
-///
-/// 这一版沿用同一套手法：v36 是按条件 UPDATE 的数据迁移（重跑空操作）、v38
-/// 是 `CREATE ... IF NOT EXISTS` 整段重放、v37 两条裸 ALTER 用 [`table_has_column`]
-/// 逐列守门。上游谱系 / 全新库跑它等于空操作。
 /// ── 版本 40：补齐报表覆盖索引 ────────────────────────────────
 /// 趋势查询读取完成状态、错误与输出 Token，来源筛选还需要 `origin`。
 /// 重建 v15 的索引以覆盖这些列，避免在共享连接锁内逐行读取请求明细。
@@ -483,19 +400,11 @@ pub fn is_reserved(key: &str) -> bool {
 /// 为 `local_direct_refs` 增加 `device_id` 与 `device_name` 列（空串表示服务端
 /// 本机采集，非空表示某台桌面客户端电脑上报），用于多台电脑接入同一远端服务器
 /// 时的去重隔离、按设备统计与原电脑按需预览对话原文。
-///
-/// ── 版本 46-49：fork 既有补偿在本轮再顺延 ─────────────────────
-/// 上游 3.6.2/3.6.3 又占用了 v39-v45（测速列 / 汇总索引 / 任务来源 / 百万级日志
-/// 索引 / decode_status / 本机直连设备列）。fork 的 logs 索引、撞号补列与两条
-/// 上游补偿因此从 v39-v42 顺延到 v46-v49；旧库从 42/45 升上来会依次跑到。
-///
-/// ── 版本 50：补齐 v39 / v42 撞号漏掉的列 ──────────────────────
-/// 上游的 v39（请求测速四列）与 v42（任务插件来源列）同样落在本 fork 旧谱系
-/// 的 v39-v42 区间里 —— 旧库跑不到它们。其中 `is_stream` 是 v43 局部索引
-/// `idx_requests_non_stream_ts` 的条件列，缺列会让 v43 建索引失败、**整个
-/// 迁移事务回滚、数据库打不开**。v43 内已有一份守门（索引必须先于它建），
-/// v50 是双保险，顺带把 `task_plugins.source_info_json` 一并补齐。
-pub const SCHEMA_VERSION: i64 = 50;
+/// ── 版本 46：请求日志记录上下游 request id ────────────────────
+/// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
+/// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
+/// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
+pub const SCHEMA_VERSION: i64 = 52;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1238,11 +1147,9 @@ fn apply_version(
         30 => conn.execute_batch(include_str!("schema_usage_diagnostics.sql")),
         31 => conn.execute_batch(include_str!("schema_checkin_records_index.sql")),
         32 => conn.execute_batch(include_str!("schema_model_pricing.sql")),
-        // v33-v35：上游 3.6.0 新特性（任务插件 / 隐私脱敏 / 本机直连采集）。
         33 => conn.execute_batch(include_str!("schema_task_plugins.sql")),
         34 => conn.execute_batch(include_str!("schema_privacy_redaction.sql")),
         35 => conn.execute_batch(include_str!("schema_local_direct.sql")),
-        // v36-v38：上游 3.6.1 新特性（本机直连 Antigravity 归属 / 请求协议列 / API Key 用量列）。
         36 => local_direct_v36::migrate_local_direct_antigravity(conn),
         37 => conn.execute_batch(include_str!("schema_request_protocol.sql")),
         38 => conn.execute_batch(include_str!("schema_api_key_usage.sql")),
@@ -1253,19 +1160,280 @@ fn apply_version(
         43 => v43_upgrade_logs_and_indexes(conn),
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
-        // v46：logs 补 (level, id DESC) 索引（未读失败角标水位查询的根治，
-        // 见 schema_logs_level.sql）。原为 v30，多次合入上游后顺延到 46；幂等。
-        46 => conn.execute_batch(include_str!("schema_logs_level.sql")),
-        // v47：补齐 v30 撞号可能漏跑的 `ALTER TABLE ADD COLUMN`。
-        47 => ensure_columns_34(conn),
-        // v48：补齐 v33/v34 撞号漏掉的任务插件表与 privacy_hits 列。
-        48 => ensure_upstream_v33_v35(conn),
-        // v49：补齐 v36-v38 撞号漏掉的本机直连归正 / 请求协议列 / API Key 用量表。
-        49 => ensure_upstream_v36_v38(conn),
-        // v50：补齐 v39 / v42 撞号漏掉的列（请求测速四列 + 任务插件来源列）。
-        50 => ensure_upstream_v39_v42(conn),
+        46 => v46_upgrade_request_ids(conn),
+        // ── 版本 47-51：fork 既有补偿在本轮再顺延 ────────────────────
+        // 上游 v3.6.4 把 v46 定为「requests 补上下游 request id」，与本 fork
+        // 原先的 v46（日志级别列）**撞号**。撞号意味着其中一条永远不会被
+        // 执行 —— 旧库升级后 `downstream_request_id` / `upstream_request_id`
+        // 两列不会建出，而上游的请求日志代码要读写它们。
+        //
+        // 处理：上游 v46 保持不动，本 fork 的 v46-v50 整体顺延到 v47-v51，
+        // 再用 v52 兜底补齐上游 v46 的两列（补偿是幂等的，双保险）。
+        47 => conn.execute_batch(include_str!("schema_logs_level.sql")),
+        48 => ensure_columns_34(conn),
+        49 => ensure_upstream_v33_v35(conn),
+        50 => ensure_upstream_v36_v38(conn),
+        51 => ensure_upstream_v39_v42(conn),
+        52 => ensure_upstream_v46_request_ids(conn),
         _ => Ok(()),
     }
+}
+
+/// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。
+fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
+    let has_downstream: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'downstream_request_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_upstream: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'upstream_request_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_downstream > 0 && has_upstream > 0 {
+        return Ok(());
+    }
+    if has_downstream == 0 && has_upstream == 0 {
+        return conn.execute_batch(include_str!("schema_request_ids.sql"));
+    }
+    if has_downstream == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN downstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if has_upstream == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN upstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 45：为 `local_direct_refs` 补齐 `device_id` 与 `device_name` 列，支持桌面客户端远端上报本机直连用量。
+fn v45_upgrade_local_direct_device_cols(conn: &Connection) -> rusqlite::Result<()> {
+    let has_device_id: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_device_id == 0 {
+        conn.execute_batch(
+            "ALTER TABLE local_direct_refs ADD COLUMN device_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    let has_device_name: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_name'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_device_name == 0 {
+        conn.execute_batch(
+            "ALTER TABLE local_direct_refs ADD COLUMN device_name TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_local_direct_refs_device_agent \
+         ON local_direct_refs(device_id, agent_id, ts DESC);",
+    )?;
+    Ok(())
+}
+
+/// 版本 44：为 `requests` 补齐 `decode_status` 列，记录测速判定状态。
+fn v44_upgrade_request_speed_status(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'decode_status'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN decode_status TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 43：为百万级日志 / 请求日志补齐 `routine` 列、回填存量兼容分类，并建立局部 / 覆盖索引。
+fn v43_upgrade_logs_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let has_routine: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('logs') WHERE name = 'routine'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_routine == 0 {
+        conn.execute_batch("ALTER TABLE logs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
+    let mut last_id: i64 = 0;
+    const BATCH: usize = 4096;
+    loop {
+        let mut batch_max_id = last_id;
+        let mut fetched = 0usize;
+        let updates = {
+            let mut select = conn.prepare_cached(
+                "SELECT id, ts, level, category, message, data FROM logs \
+                 WHERE id > ?1 \
+                   AND (category IN ('server', 'plugin') \
+                     OR (category = 'account' AND level = 'error') \
+                     OR message LIKE '[%' \
+                     OR instr(COALESCE(data, ''), '\"routine\"') > 0) \
+                 ORDER BY id ASC LIMIT ?2",
+            )?;
+            let rows = select.query_map(rusqlite::params![last_id, BATCH as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (id, ts, raw_level, raw_category, raw_message, raw_data_str) = item?;
+                fetched += 1;
+                batch_max_id = id;
+                let raw_data: Option<serde_json::Value> = raw_data_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                let prepared = crate::server::logs_store::prepare_entry(
+                    crate::server::logs_store::LogEntry {
+                        id: id.max(0) as u64,
+                        ts,
+                        level: raw_level.clone(),
+                        category: raw_category.clone(),
+                        message: raw_message.clone(),
+                        data: raw_data.clone(),
+                    },
+                );
+                let routine = prepared.is_routine();
+                if routine
+                    || prepared.level != raw_level
+                    || prepared.category != raw_category
+                    || prepared.message != raw_message
+                    || prepared.data != raw_data
+                {
+                    let data_json = prepared
+                        .data
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    out.push((
+                        prepared.level,
+                        prepared.category,
+                        prepared.message,
+                        data_json,
+                        i64::from(routine),
+                        id,
+                    ));
+                }
+            }
+            out
+        };
+
+        if !updates.is_empty() {
+            let mut update = conn.prepare_cached(
+                "UPDATE logs SET level = ?, category = ?, message = ?, data = ?, routine = ? WHERE id = ?",
+            )?;
+            for (level, category, message, data_json, routine, id) in updates {
+                update.execute(rusqlite::params![
+                    level,
+                    category,
+                    message,
+                    data_json,
+                    routine,
+                    id
+                ])?;
+            }
+        }
+        if fetched < BATCH {
+            break;
+        }
+        last_id = batch_max_id;
+    }
+
+    conn.execute_batch(include_str!("schema_v43_million_logs_indexes.sql"))
+}
+
+/// 版本 22：把「模型目录刷新」那条任务的**失败冷却**清掉（数据修复，无 DDL）。
+///
+/// ── 修的是什么 ──────────────────────────────────────────────
+/// 旧判据是 `failed == 0`（`core::scheduled_tasks::run_backend` 的
+/// `TASK_MODEL_REFRESH` 分支）：**任何一家**提供商刷新失败就把整轮算作失败。
+/// 而逐家失败是常态 —— 一家的登录态被上游作废（例如 CatPaw 的长期 401）就足以
+/// 让每一轮都失败一次，`failures` 于是按 `1h × 2^(n-1)` 一路顶到 24 小时上限，
+/// 其余能刷的家跟着一起停在旧清单上。界面上表现为「冷却中，N 小时后重试」，
+/// 看起来就是刷新功能坏了。
+///
+/// 判据已改成与凭证维护同一条（`round_succeeded`：有成功就不算整轮失败），
+/// 但**存量库里那串失败计数与 `retryAt` 还在**：不在这里清一次，用户升级后
+/// 仍要干等到旧冷却到期（实测能到二十多小时），等于修复不生效。
+///
+/// ── 为什么只清模型刷新这一条 ─────────────────────────────────
+/// 别的任务没有这个误判来源，它们的冷却记的是真实失败（断网 / 上游故障），
+/// 一并清掉等于替用户提前解封、白打一轮上游。
+///
+/// ── 为什么在这里做而不是写个一次性标记键 ─────────────────────
+/// `user_version` 本身就是「每个版本只跑一次」的事实来源（见 [`migrate`]），
+/// 复用它零新增状态；而 kv 里再放一个标记键还要登记进 `RESERVED_KV_KEYS`，
+/// 否则一次配置写入就会把它当「已删除的键」清掉、下次启动重跑一遍。
+///
+/// 失败不致命：状态是 `kv.backgroundTaskState` 里的一份 JSON，读不到 / 解析不出
+/// 就当作「没有要修的」，不让它挡住整个升级。
+fn reset_model_refresh_cooldown(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    use serde_json::{json, Map, Value};
+
+    let text: Option<String> = conn
+        .query_row("SELECT value FROM kv WHERE key = 'backgroundTaskState'", [], |row| row.get(0))
+        .optional()?;
+    let Some(text) = text else { return Ok(()) };
+    let Ok(mut states) = serde_json::from_str::<Map<String, Value>>(&text) else {
+        return Ok(());
+    };
+    // 任务级键就是任务 id 本身（`scheduled_tasks::state_key`：模型刷新不是更新
+    // 检查那种带仓库前缀的特例）。逐家的 `modelRefresh:<provider>` 键不动 ——
+    // 它们的冷却记的是各家自己的失败，与这条误判无关。
+    let Some(state) = states.get_mut("modelRefresh").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let had_cooldown = state.get("retryAt").and_then(Value::as_i64).unwrap_or(0) > 0
+        || state.get("failures").and_then(Value::as_u64).unwrap_or(0) > 0;
+    if !had_cooldown {
+        return Ok(());
+    }
+    state.insert("retryAt".to_string(), json!(0));
+    state.insert("failures".to_string(), json!(0));
+    let encoded = serde_json::to_string(&states)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    conn.execute(
+        "UPDATE kv SET value = ?1 WHERE key = 'backgroundTaskState'",
+        rusqlite::params![encoded],
+    )?;
+    Ok(())
+}
+/// 表里有没有这一列（`PRAGMA table_info` 逐行读列名）。
+///
+/// 返回 `Option<bool>`：`Some(true)` = 列在，`Some(false)` = 表在但列不在，
+/// `None` = 表本身不存在。三态是必要的 —— 「表不在」与「列不在」在
+/// `PRAGMA table_info` 下的表现一样（都读不到那一行），但前者不该去 ALTER。
+fn table_has_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<Option<bool>> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    let mut found_table = false;
+    while let Some(row) = rows.next()? {
+        found_table = true;
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(Some(true));
+        }
+    }
+    Ok(if found_table { Some(false) } else { None })
 }
 
 /// 版本 34：按「列在不在」补齐 v30 撞号可能漏跑的加列迁移。
@@ -1317,74 +1485,6 @@ fn ensure_columns_34(conn: &Connection) -> rusqlite::Result<()> {
         ))?;
     }
     Ok(())
-}
-
-/// 版本 45：为 `local_direct_refs` 补齐 `device_id` 与 `device_name` 列，支持桌面客户端远端上报本机直连用量。
-fn v45_upgrade_local_direct_device_cols(conn: &Connection) -> rusqlite::Result<()> {
-    let has_device_id: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_id'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_device_id == 0 {
-        conn.execute_batch(
-            "ALTER TABLE local_direct_refs ADD COLUMN device_id TEXT NOT NULL DEFAULT '';",
-        )?;
-    }
-    let has_device_name: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('local_direct_refs') WHERE name = 'device_name'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_device_name == 0 {
-        conn.execute_batch(
-            "ALTER TABLE local_direct_refs ADD COLUMN device_name TEXT NOT NULL DEFAULT '';",
-        )?;
-    }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_local_direct_refs_device_agent \
-         ON local_direct_refs(device_id, agent_id, ts DESC);",
-    )?;
-    Ok(())
-}
-
-/// 版本 44：为 `requests` 补齐 `decode_status` 列，记录测速判定状态。
-fn v44_upgrade_request_speed_status(conn: &Connection) -> rusqlite::Result<()> {
-    let has_col: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'decode_status'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_col == 0 {
-        conn.execute_batch(
-            "ALTER TABLE requests ADD COLUMN decode_status TEXT NOT NULL DEFAULT '';",
-        )?;
-        
-    }
-    Ok(())
-}
-
-/// 表里有没有这一列（`PRAGMA table_info` 逐行读列名）。
-///
-/// 返回 `Option<bool>`：`Some(true)` = 列在，`Some(false)` = 表在但列不在，
-/// `None` = 表本身不存在。三态是必要的 —— 「表不在」与「列不在」在
-/// `PRAGMA table_info` 下的表现一样（都读不到那一行），但前者不该去 ALTER。
-fn table_has_column(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-) -> rusqlite::Result<Option<bool>> {
-    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = statement.query([])?;
-    let mut found_table = false;
-    while let Some(row) = rows.next()? {
-        found_table = true;
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(Some(true));
-        }
-    }
-    Ok(if found_table { Some(false) } else { None })
 }
 
 /// 补齐上游 v33/v34/v35 被撞号跳过的对象（v38 幂等补偿迁移）。
@@ -1494,193 +1594,33 @@ fn ensure_upstream_v39_v42(conn: &Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
-fn v43_upgrade_logs_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
-    let has_routine: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('logs') WHERE name = 'routine'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_routine == 0 {
-        conn.execute_batch("ALTER TABLE logs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0;")?;
-    }
 
-    let mut last_id: i64 = 0;
-    const BATCH: usize = 4096;
-    loop {
-        let mut batch_max_id = last_id;
-        let mut fetched = 0usize;
-        let updates = {
-            let mut select = conn.prepare_cached(
-                "SELECT id, ts, level, category, message, data FROM logs \
-                 WHERE id > ?1 \
-                   AND (category IN ('server', 'plugin') \
-                     OR (category = 'account' AND level = 'error') \
-                     OR message LIKE '[%' \
-                     OR instr(COALESCE(data, ''), '\"routine\"') > 0) \
-                 ORDER BY id ASC LIMIT ?2",
-            )?;
-            let rows = select.query_map(rusqlite::params![last_id, BATCH as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                let (id, ts, raw_level, raw_category, raw_message, raw_data_str) = item?;
-                fetched += 1;
-                batch_max_id = id;
-                let raw_data: Option<serde_json::Value> = raw_data_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                let prepared = crate::server::logs_store::prepare_entry(
-                    crate::server::logs_store::LogEntry {
-                        id: id.max(0) as u64,
-                        ts,
-                        level: raw_level.clone(),
-                        category: raw_category.clone(),
-                        message: raw_message.clone(),
-                        data: raw_data.clone(),
-                    },
-                );
-                let routine = prepared.is_routine();
-                if routine
-                    || prepared.level != raw_level
-                    || prepared.category != raw_category
-                    || prepared.message != raw_message
-                    || prepared.data != raw_data
-                {
-                    let data_json = prepared
-                        .data
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    out.push((
-                        prepared.level,
-                        prepared.category,
-                        prepared.message,
-                        data_json,
-                        i64::from(routine),
-                        id,
-                    ));
-                }
-            }
-            out
-        };
-
-        if !updates.is_empty() {
-            let mut update = conn.prepare_cached(
-                "UPDATE logs SET level = ?, category = ?, message = ?, data = ?, routine = ? WHERE id = ?",
-            )?;
-            for (level, category, message, data_json, routine, id) in updates {
-                update.execute(rusqlite::params![
-                    level,
-                    category,
-                    message,
-                    data_json,
-                    routine,
-                    id
-                ])?;
-            }
-        }
-        if fetched < BATCH {
-            break;
-        }
-        last_id = batch_max_id;
-    }
-
-    // ── 建索引前补齐上游 v39 的四列 ──────────────────────────────
-    //
-    // `schema_v43_million_logs_indexes.sql` 里有局部索引以 `is_stream = 0`
-    // 为条件，而 `is_stream` 属于上游 v39（`schema_request_speed.sql` 的四条
-    // 裸 ALTER）。本 fork 的 v39 曾经是「logs 索引 / 补列 / task 补偿」，
-    // 上游 3.6.2 起把 v39 重新定义为「请求测速列」—— 于是**从本 fork 旧库
-    // （user_version=42）升上来的库已经跑过 v39，那四条 ALTER 永远不会再跑**，
-    // `is_stream` 列从不存在；等 v43 建这个局部索引时，SQLite 直接报
-    // `no such column: is_stream`，整个迁移事务回滚 → **数据库打不开**，
-    // 网关降级成一堆「数据库不可用」，账号、任务、配置全部失效。
-    //
-    // 补列放在 v43 里有两重理由：① v43 建的索引依赖这些列，列不在就是它
-    // 的责任范围；② 补偿迁移的编号必须**小于**被依赖的版本，而 v39 已被上游
-    // 占用、fork 的补偿又排在 v46 之后 —— 靠后补来不及。
-    //
-    // 逐列守门：列在就不动（上游谱系 / 全新库跑它等于空操作）。
-    const V39_COLUMNS: &[(&str, &str, &str)] = &[
-        ("requests", "is_stream", "INTEGER"),
-        ("requests", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
-        ("requests", "decode_tokens", "INTEGER"),
-        ("requests", "decode_ms", "INTEGER"),
+/// 版本 52：补齐上游 v46（requests 上下游 request id）漏掉的两列。
+///
+/// 上游 v3.6.4 把 v46 定为「requests 补上下游 request id 两列」，而本 fork
+/// 原先的 v46 已被「日志级别列」占用 —— 两条谱系在 v46 撞号。旧库的
+/// `user_version` 已经走过 46，上游那条迁移**永远不会被执行**，
+/// `downstream_request_id` / `upstream_request_id` 两列不会建出，而上游的
+/// 请求日志要读写它们。
+///
+/// 本 fork 的 v46 已顺延到 v47（见上面的版本分配），上游 v46 在新库上正常
+/// 执行；但**从旧库升上来的库**走不到 v46，这里用补偿兜底。
+///
+/// 两列都是裸 `ALTER TABLE ADD COLUMN`，没有 `IF NOT EXISTS` 形式，重复执行
+/// 会报 "duplicate column name"，因此必须逐列判断、缺了才补。
+fn ensure_upstream_v46_request_ids(conn: &Connection) -> rusqlite::Result<()> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("requests", "downstream_request_id", "TEXT NOT NULL DEFAULT ''"),
+        ("requests", "upstream_request_id", "TEXT NOT NULL DEFAULT ''"),
     ];
-    for &(table, column, definition) in V39_COLUMNS {
+    for &(table, column, definition) in COLUMNS {
         match table_has_column(conn, table, column)? {
-            Some(true) | None => continue,
+            Some(true) | None => continue, // 列已在 / 表不在 —— 都不 ALTER
             Some(false) => {}
         }
         conn.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {definition};"
         ))?;
     }
-
-    conn.execute_batch(include_str!("schema_v43_million_logs_indexes.sql"))
-}
-
-/// 版本 22：把「模型目录刷新」那条任务的**失败冷却**清掉（数据修复，无 DDL）。
-///
-/// ── 修的是什么 ──────────────────────────────────────────────
-/// 旧判据是 `failed == 0`（`core::scheduled_tasks::run_backend` 的
-/// `TASK_MODEL_REFRESH` 分支）：**任何一家**提供商刷新失败就把整轮算作失败。
-/// 而逐家失败是常态 —— 一家的登录态被上游作废（例如 CatPaw 的长期 401）就足以
-/// 让每一轮都失败一次，`failures` 于是按 `1h × 2^(n-1)` 一路顶到 24 小时上限，
-/// 其余能刷的家跟着一起停在旧清单上。界面上表现为「冷却中，N 小时后重试」，
-/// 看起来就是刷新功能坏了。
-///
-/// 判据已改成与凭证维护同一条（`round_succeeded`：有成功就不算整轮失败），
-/// 但**存量库里那串失败计数与 `retryAt` 还在**：不在这里清一次，用户升级后
-/// 仍要干等到旧冷却到期（实测能到二十多小时），等于修复不生效。
-///
-/// ── 为什么只清模型刷新这一条 ─────────────────────────────────
-/// 别的任务没有这个误判来源，它们的冷却记的是真实失败（断网 / 上游故障），
-/// 一并清掉等于替用户提前解封、白打一轮上游。
-///
-/// ── 为什么在这里做而不是写个一次性标记键 ─────────────────────
-/// `user_version` 本身就是「每个版本只跑一次」的事实来源（见 [`migrate`]），
-/// 复用它零新增状态；而 kv 里再放一个标记键还要登记进 `RESERVED_KV_KEYS`，
-/// 否则一次配置写入就会把它当「已删除的键」清掉、下次启动重跑一遍。
-///
-/// 失败不致命：状态是 `kv.backgroundTaskState` 里的一份 JSON，读不到 / 解析不出
-/// 就当作「没有要修的」，不让它挡住整个升级。
-fn reset_model_refresh_cooldown(conn: &Connection) -> rusqlite::Result<()> {
-    use rusqlite::OptionalExtension;
-    use serde_json::{json, Map, Value};
-
-    let text: Option<String> = conn
-        .query_row("SELECT value FROM kv WHERE key = 'backgroundTaskState'", [], |row| row.get(0))
-        .optional()?;
-    let Some(text) = text else { return Ok(()) };
-    let Ok(mut states) = serde_json::from_str::<Map<String, Value>>(&text) else {
-        return Ok(());
-    };
-    // 任务级键就是任务 id 本身（`scheduled_tasks::state_key`：模型刷新不是更新
-    // 检查那种带仓库前缀的特例）。逐家的 `modelRefresh:<provider>` 键不动 ——
-    // 它们的冷却记的是各家自己的失败，与这条误判无关。
-    let Some(state) = states.get_mut("modelRefresh").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    let had_cooldown = state.get("retryAt").and_then(Value::as_i64).unwrap_or(0) > 0
-        || state.get("failures").and_then(Value::as_u64).unwrap_or(0) > 0;
-    if !had_cooldown {
-        return Ok(());
-    }
-    state.insert("retryAt".to_string(), json!(0));
-    state.insert("failures".to_string(), json!(0));
-    let encoded = serde_json::to_string(&states)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    conn.execute(
-        "UPDATE kv SET value = ?1 WHERE key = 'backgroundTaskState'",
-        rusqlite::params![encoded],
-    )?;
     Ok(())
 }

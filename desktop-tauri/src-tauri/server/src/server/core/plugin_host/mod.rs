@@ -115,58 +115,11 @@ pub fn host_target() -> String {
 /// 于是「库里还有它的账号」时界面只能显示裸 id —— 用户看到一个 `demo`
 /// 分组，不知道那是什么。清单里写着 label，读它即可。
 ///
-/// ── 为什么必须缓存（2026-11-13 账号中心卡死修复）──────────────
-/// 展示名的**查表**在 `pack_view::provider_label`：它读注册表里已缓存的
-/// 清单（`manifest_providers`），不像早期那样对每个包都去读 `manifest`
-/// 与 `pack.json`、查兼容性与启动状态。但它每次调用仍要读一次注册表
-/// 文件，`script::registered_label` 还要再读一遍脚本注册表。早期这里
-/// 只被 provider 摘要调用一次，代价可忽略。后来 `providers::label_of`
-/// 成了 `session_models` 逐条模型、路由组投影逐成员的公共出口 ——
-/// 一次 `/api/session` 会问三十多次，等于几十次文件读，实测把该阶段
-/// 拖到 36-38 秒且稳定复现。
-///
-/// 所以这里再叠一层进程内备忘（见下）。展示名只是静态文案，最多陈旧到
-/// 下一次失效，不参与任何转发判定。
+/// 代价是每次调用都读一遍注册表与 `pack.json`。这个函数的唯一消费方是
+/// provider 摘要（一次 `/api/session` 调一次、只对「有账号但没在跑」的家
+/// 问），量级可以忽略；真要优化再加缓存，别在这里提前做。
 pub fn provider_label(id: &str) -> Option<String> {
-    // ── 命中即返回，不碰磁盘 ───────────────────────────────────
-    if let Ok(guard) = label_cache().read() {
-        if let Some(cached) = guard.get(id) {
-            return cached.clone();
-        }
-    }
-    // 查不到的结果**也**缓存：陌生 id（界面上已知的 provider 大多不在
-    // 已装包里）反复触发 `script::registered_label` 的磁盘读，同样会拖慢
-    // 首次渲染。展示名只是静态文案，陈旧到下一次失效即可。
-    //
-    // 查表顺序照上游：`pack_view` 走插件包清单，`script` 兜底脚本注册表。
-    let found = pack_view::provider_label(id).or_else(|| script::registered_label(id));
-    if let Ok(mut guard) = label_cache().write() {
-        guard.insert(id.to_string(), found.clone());
-    }
-    found
-}
-
-fn label_cache() -> &'static std::sync::RwLock<
-    std::collections::HashMap<String, Option<String>>,
-> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<std::collections::HashMap<String, Option<String>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
-}
-
-/// 插件包 / 配置变更后清空展示名缓存。由 `PackRegistry::save()` 与
-/// `script::storage::save()` 调用，调用点不必逐个记着这件事。
-///
-/// ── 失效出口为什么只有这两个 ─────────────────────────────────
-/// 展示名只依赖「已安装包清单」与「脚本注册表」，跟模型目录 generation
-/// 无关。所以后台目录刷新（`providers::catalog::snapshot`）**不要**顺手
-/// 清这里 —— 那条路径被高频调用，与 `/api/session` 并发时会把缓存打掉，
-/// 列表里逐条 `label_of` 又各自去查一遍盘，首屏耗时随账号数线性增长。
-pub fn invalidate_provider_labels() {
-    if let Ok(mut guard) = label_cache().write() {
-        guard.clear();
-    }
+    pack_view::provider_label(id).or_else(|| script::registered_label(id))
 }
 
 /// 插件目录的展示路径（界面显示「装到哪儿了」用）。

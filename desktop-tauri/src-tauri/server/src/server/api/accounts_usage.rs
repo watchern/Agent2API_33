@@ -108,9 +108,6 @@ pub fn scoped_usage_snapshot(state: &ServerState, body: &Bytes) -> Response {
 }
 
 /// GET /api/accounts/usage/snapshot：历史读数与当前任务状态分别返回。
-///
-/// `?ids=` 是上游新增的**账号范围**参数（JSON 数组字符串）：只投影这些账号的
-/// 读数，用于账号页只看当前分页的读数，不必拉全量。
 pub async fn accounts_usage_snapshot(state: &ServerState, query: &str) -> Response {
     let expected_rev = query_param(query, "resultsRev").filter(|value| !value.is_empty());
     if let Some(ids) = query_param(query, "ids") {
@@ -122,19 +119,7 @@ pub async fn accounts_usage_snapshot(state: &ServerState, query: &str) -> Respon
             ok_json(super::accounts_usage_snapshot::snapshot(state.store(), &ids, expected_rev.as_deref()))
         });
     }
-    // 快照构造整条是同步的（账号公开形态 → 限制器投影 → 排序）。旧实现直接
-    // 跑在 axum 的 tokio worker 上：一条 6–14 秒的慢请求就占住一个 worker，
-    // 几条并发足以让整个管理面板（含 /api/session）停摆。移到 blocking 线程池，
-    // worker 只负责等结果；配合 usage_query 的短缓存，多数请求只取一份现成 JSON。
-    // 上游新增的 resultsRev 短缓存判定同样放进 blocking 线程，避免把整份快照
-    // 构造重新搬回 worker（fork 既有的慢请求修复）。
-    let store = state.store().clone();
-    // `expected_rev` 已是 Option<String>，直接移进闭包即可；这里曾写成
-    // `.map(str::to_string)`，但那是给 Option<&str> 用的，String 上传参类型不匹配。
-    let snapshot = tokio::task::spawn_blocking(move || {
-        usage_query::snapshot_with_rev(&store, expected_rev.as_deref())
+    crate::server::core::blocking::in_place(|| {
+        ok_json(usage_query::snapshot_with_rev(state.store(), expected_rev.as_deref()))
     })
-    .await
-    .unwrap_or_else(|_| json!({ "at": 0, "results": [], "queries": [], "skipped": 0 }));
-    ok_json(snapshot)
 }

@@ -99,9 +99,9 @@ name: build
 # 构建仓库的 `publish-installers.yml` 自动发布并同步回本仓库。
 
 on:
-  # fork 只需要 Windows 包(由 build-windows.yml 在 tag 推送时自动构建);
-  # 本多平台流水线依赖派发到构建仓库的 secret,fork 缺失必然失败,故关闭
-  # tag 触发,仅保留手动入口。
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:

@@ -374,7 +374,15 @@ function applyBackendStatus(status: BackendStatusPayload | null | undefined): vo
       handleOfflineSignal(status.detail || '', 'probe')
       return
     }
-    if (status.phase === 'ready' || status.phase === 'login' || status.phase === 'error') {
+    if (status.phase === 'login') {
+      if (typeof window !== 'undefined' && !window.location.pathname.endsWith('/login.html')) {
+        window.location.replace(`login.html${window.location.search}`)
+        return
+      }
+      markConnected()
+      return
+    }
+    if (status.phase === 'ready' || status.phase === 'error') {
       markConnected()
       return
     }
@@ -419,6 +427,19 @@ async function probeHealthDirect(): Promise<boolean> {
       headers: { Accept: 'application/json' },
       signal: controller?.signal,
     })
+    if (response.status === 404) {
+      const fallback = await fetch('/api/panel/status', {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        signal: controller?.signal,
+      })
+      if (!fallback.ok) return false
+      const payload = (await fallback.json().catch(() => null)) as {
+        success?: unknown
+        data?: { registered?: unknown } | null
+      } | null
+      return Boolean(payload?.success === true && typeof payload.data?.registered === 'boolean')
+    }
     if (!response.ok) return false
     const payload = (await response.json().catch(() => null)) as { status?: unknown } | null
     return Boolean(payload && typeof payload.status === 'string')
