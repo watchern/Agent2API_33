@@ -1,4 +1,5 @@
 ﻿import { apiCall } from './client'
+import { watchClaimVerification } from './claim-verification'
 import { locale } from './i18n'
 import type { UsageQueryRow } from '../../../ui-shared/usage-query-state'
 import type { UsageQuerySettings } from '../../../ui-shared/usage-query-settings'
@@ -98,6 +99,7 @@ export type SessionPayload = {
     providers?: ProviderSummary[]
   }
   providerIcons?: Record<string, string>
+  claimVerificationProviders?: string[]
   lastRequestModel?: string | null
   routedAccountId?: string | null
   defaultModel?: string | null
@@ -493,8 +495,13 @@ export function fetchCheckinCenter(signal?: AbortSignal): Promise<CheckinCenterP
   return apiCall('/api/checkin-center', { signal })
 }
 
-export function runCheckin(id?: string): Promise<CheckinRunResult> {
-  return apiCall('/api/accounts/checkin', { method: 'POST', body: id ? { id } : {} })
+export async function runCheckin(id?: string): Promise<CheckinRunResult> {
+  const stop = watchClaimVerification(id)
+  try {
+    return await apiCall('/api/accounts/checkin', { method: 'POST', body: id ? { id } : {} })
+  } finally {
+    stop()
+  }
 }
 
 export function setAutoCheckin(enabled: boolean): Promise<unknown> {
@@ -559,6 +566,7 @@ export type ManageModel = {
   aliases?: string[]
   supports_image_generation?: boolean
   supports_image_editing?: boolean
+  effectiveProtocol?: string
   supports_embeddings?: boolean
   supports_rerank?: boolean
   supports_decisions?: boolean
@@ -616,20 +624,34 @@ export function removeModelMapping(payload: {
   return apiCall<ManageView>('/api/models/mappings/remove', { method: 'POST', body: payload })
 }
 
+export type ModelTestImage = {
+  id: string
+  url?: string
+  mime?: string
+  width?: number
+  height?: number
+  revised_prompt?: string
+}
+
 export type ModelTestResponse = {
   ok?: boolean
   success?: boolean
   status?: number
   durationMs?: number
+  duration_ms?: number
   firstByteMs?: number
   firstResponseMs?: number
   accountId?: string
+  account_id?: string
   accountName?: string
+  account_name?: string
   provider?: string
   model?: string
+  protocol?: string
   reply?: string
   content?: string
   reasoning?: string
+  images?: ModelTestImage[]
   error?: string
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number }
 }
@@ -640,7 +662,19 @@ export function testModelOnline(
     model: string
     account_id?: string
     prompt?: string
-    protocol?: 'chat_completions' | 'responses' | 'anthropic' | 'gemini' | 'embeddings' | 'rerank' | 'decisions' | 'systemone'
+    size?: string
+    images?: string[]
+    protocol?:
+      | 'chat_completions'
+      | 'responses'
+      | 'anthropic'
+      | 'gemini'
+      | 'images_generations'
+      | 'images_edits'
+      | 'embeddings'
+      | 'rerank'
+      | 'decisions'
+      | 'systemone'
   },
   signal?: AbortSignal,
 ): Promise<ModelTestResponse> {
@@ -724,6 +758,21 @@ export type KeyUsageSnapshot = {
   exceededReason?: string | null
 }
 
+export type KeyAccountOption = {
+  id: string
+  name?: string
+  provider: string
+  providerLabel?: string
+  enabled?: boolean
+}
+
+export type KeyRoutingGroupOption = {
+  id: string
+  name: string
+  model: string
+  memberCount?: number
+}
+
 export type GatewayKey = {
   id?: string
   name?: string
@@ -732,6 +781,8 @@ export type GatewayKey = {
   enabled?: boolean
   createdAt?: number
   allowedProviders?: string[]
+  allowedAccounts?: string[]
+  allowedRoutingGroups?: string[]
   allowedModels?: string[]
   maxConcurrent?: number | null
   inFlight?: number
@@ -743,6 +794,8 @@ export type KeysPayload = {
   keys?: GatewayKey[]
   authRequired?: boolean
   providers?: ProviderSummary[]
+  accounts?: KeyAccountOption[]
+  routingGroups?: KeyRoutingGroupOption[]
   modelsByProvider?: Record<string, string[]>
 }
 
@@ -754,6 +807,8 @@ export function createKey(payload: {
   name: string
   key?: string
   allowedProviders: string[]
+  allowedAccounts?: string[]
+  allowedRoutingGroups?: string[]
   allowedModels: string[]
   maxConcurrent?: number | null
   usageLimit?: KeyUsageLimit | null
@@ -767,6 +822,8 @@ export function updateKey(
     name?: string
     enabled?: boolean
     allowedProviders?: string[]
+    allowedAccounts?: string[]
+    allowedRoutingGroups?: string[]
     allowedModels?: string[]
     maxConcurrent?: number | null
     usageLimit?: KeyUsageLimit | null
@@ -820,10 +877,27 @@ export type CustomProviderSummary = {
   id?: string
   name?: string
   label?: string
+  protocol?: string
+  baseUrl?: string
+  headers?: Record<string, string>
+  extraBody?: Record<string, unknown>
+  extraBodyMode?: 'default' | 'override' | string
 }
 
 export function fetchCustomProviders(signal?: AbortSignal): Promise<{ providers?: CustomProviderSummary[] }> {
   return apiCall<{ providers?: CustomProviderSummary[] }>('/api/custom-providers', { signal })
+}
+
+export function updateCustomProvider(patch: {
+  id: string
+  headers?: Record<string, string>
+  extraBody?: Record<string, unknown>
+  extraBodyMode?: 'default' | 'override'
+}): Promise<{ provider?: CustomProviderSummary }> {
+  return apiCall<{ provider?: CustomProviderSummary }>('/api/custom-providers/update', {
+    method: 'POST',
+    body: patch,
+  })
 }
 
 export type AccountStatusFilter = 'all' | 'enabled' | 'disabled' | 'limited' | 'relogin' | 'expired'
