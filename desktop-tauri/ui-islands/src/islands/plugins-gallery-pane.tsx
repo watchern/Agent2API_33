@@ -10,7 +10,7 @@ import type { ScriptPluginsController } from '../../../ui-shared/plugins-scripts
 import { PluginStreamFooter, type PluginStreamState } from '../../../ui-shared/plugins-stream-footer'
 import { PLUGIN_GRID_CLASS, type PluginViewMode, type ThirdPartyPrepareInput } from '../../../ui-shared/plugins-store'
 import { PluginPageToolbar, type PluginSortKey } from './plugins-toolbar'
-import { pluginRailSubtitle, pluginRailTitle, type PluginRailKey } from './plugins-rail'
+import { pluginRailSubtitle, pluginRailTitle, showsProviderPanel, type PluginRailKey } from './plugins-rail'
 import type { PluginBatchItem } from '../../../ui-shared/plugins-batch-items'
 import type { PluginBatchModel } from '../../../ui-shared/plugins-batch-runner'
 import { PluginBatchProgress, PluginBatchToolbar } from '../../../ui-shared/plugins-batch-view'
@@ -19,7 +19,7 @@ import { PluginCatalogStatus } from '../../../ui-shared/plugins-catalog-status'
 import { ScriptCatalogStatus } from '../../../ui-shared/plugins-script-catalog'
 import { ScriptOperationCard } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import type { ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
+import type { PluginCategoryFilter, ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { TaskPluginsSection } from '../../../ui-shared/task-plugins-section'
 import type { PluginsTaskData } from './plugins-scheduled-pane'
@@ -52,6 +52,7 @@ export function PluginsGalleryPane({
   deferredKeyword,
   deferredSearch,
   sortBy,
+  category,
   viewMode,
   selecting,
   selected,
@@ -107,6 +108,7 @@ export function PluginsGalleryPane({
   onClientCollectorStatusChange,
   onSearch,
   onSort,
+  onCategory,
   onViewMode,
   onToggleSelectMode,
   onChangeSelection,
@@ -148,6 +150,7 @@ export function PluginsGalleryPane({
   deferredKeyword: string
   deferredSearch: string
   sortBy: PluginSortKey
+  category: PluginCategoryFilter
   viewMode: PluginViewMode
   selecting: boolean
   selected: Set<string>
@@ -203,6 +206,7 @@ export function PluginsGalleryPane({
   onClientCollectorStatusChange: (next: PluginStatusFilter) => void
   onSearch: (value: string) => void
   onSort: (value: PluginSortKey) => void
+  onCategory: (value: PluginCategoryFilter) => void
   onViewMode: (value: PluginViewMode) => void
   onToggleSelectMode: () => void
   onChangeSelection: (keys: string[], checked: boolean) => void
@@ -239,7 +243,8 @@ export function PluginsGalleryPane({
   const isClientCollectorRail = rail === 'client-collectors'
   const checking = busy === 'check' || catalog?.checking === true
 
-  const showProvidersSection = isProvidersRail || isErrorRail || (isOverviewRail && (overviewType === 'all' || overviewType === 'providers'))
+  // 提供商面板是否可见 —— 与 plugins-rail 的共享判定同源（筛选侧也要用）。
+  const showProvidersSection = showsProviderPanel(rail, overviewType)
   const showTasksSection = isScheduledRail || (isOverviewRail && (overviewType === 'all' || overviewType === 'scheduled'))
   const showCollectorsSection = isCollectorRail || isErrorRail || (isOverviewRail && (overviewType === 'all' || overviewType === 'local-collectors'))
   const isGroupedOverview = isOverviewRail && overviewType === 'all'
@@ -320,6 +325,7 @@ export function PluginsGalleryPane({
           subtitle={pluginRailSubtitle(rail, remoteMode)}
           search={search}
           sort={sortBy}
+          category={category}
           viewMode={viewMode}
           selecting={selecting}
           locked={locked}
@@ -331,6 +337,7 @@ export function PluginsGalleryPane({
           updateDisabled={locked || active || scripts?.operation.active === true}
           onSearch={onSearch}
           onSort={onSort}
+          onCategory={onCategory}
           onViewMode={onViewMode}
           onSelect={onToggleSelectMode}
           onUpdateAll={onUpdateAll}
