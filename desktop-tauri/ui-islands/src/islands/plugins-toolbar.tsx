@@ -25,13 +25,14 @@ function sortLabel(sort: PluginSortKey): string {
  *
  * `web` / `agent` 是插件的**技术形态**（网页会话型 / Agent CLI 型），不是
  * 「网页版界面 / 桌面版界面」的意思，所以文案直接用这两个词本身 —— 它们在
- * 插件生态里是通用术语，翻译成别的词反而更难认。
+ * 插件生态里是通用术语，翻译成别的词反而更难认。展示统一用大驼峰 Web / Agent，
+ * 与添加账号弹窗里的提供商分类口径一致。
  */
 function categoryLabel(category: PluginCategoryFilter): string {
   switch (category) {
     case 'all': return t('全部')
-    case 'web': return t('web')
-    case 'agent': return t('agent')
+    case 'web': return 'Web'
+    case 'agent': return 'Agent'
   }
 }
 
@@ -125,8 +126,8 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value='all'>{t('全部')}</SelectItem>
-              <SelectItem value='web'>{t('web')}</SelectItem>
-              <SelectItem value='agent'>{t('agent')}</SelectItem>
+              <SelectItem value='web'>Web</SelectItem>
+              <SelectItem value='agent'>Agent</SelectItem>
             </SelectContent>
           </Select>
         ) : null}
