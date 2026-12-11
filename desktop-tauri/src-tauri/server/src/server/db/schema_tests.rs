@@ -150,7 +150,16 @@ fn v39_summary_index_upgrade_covers_report_queries_and_preserves_results() {
             .query_row(&cache_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
         assert_eq!(cache, expected_cache);
-        for query in [&sql, &cache_sql] {
+        // 上游 v3.6.7 的 v48 把速度列也纳入覆盖索引，报表折线查询必须同样命中。
+        let speed_summary_sql = format!(
+            "SELECT ts, model, upstream_model, total_tokens, cache_read_tokens, \
+             prompt_tokens, completion_tokens, \
+             (status >= 200 AND status < 300 AND error IS NULL), \
+             origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms \
+             FROM requests WHERE ts >= 100 AND ts <= 900 \
+             AND is_test = 0 AND status <> 0{origin_clause}"
+        );
+        for query in [&sql, &speed_summary_sql, &cache_sql] {
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
                 .unwrap()
@@ -563,9 +572,11 @@ fn v46_collision_compensation_adds_request_id_columns_to_legacy_databases() {
 #[test]
 fn v47_v48_collision_compensation_adds_captcha_columns_and_speed_index() {
     let conn = Connection::open_in_memory().unwrap();
-    // 只跑到 fork 的 v48（旧语义：ensure_columns_34），模拟撞号前的旧库
+    // 只跑到 v46，再手工把 user_version 设为 48：模拟旧库「版本号已走过
+    // 上游 v47/v48，但那两条迁移从未执行」的撞号现场。若真的 apply 到 v48，
+    // captcha 两列已经被上游 v47 建出，就测不到补偿了。
     let mut cleaned = 0;
-    for v in 1..=48 {
+    for v in 1..=46 {
         apply_version(&conn, v, &mut cleaned).unwrap();
     }
     conn.pragma_update(None, "user_version", 48).unwrap();
