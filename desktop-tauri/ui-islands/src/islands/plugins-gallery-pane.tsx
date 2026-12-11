@@ -1,16 +1,20 @@
 import * as React from 'react'
 import { Button, Card, Empty, EmptyDescription, EmptyTitle } from '@ui'
 import { InstalledPluginCard, StorePluginCard } from './plugins-cards'
-import { api, bridge, pluginName } from './plugins-shared'
+import { api, bridge } from './plugins-shared'
 import { PluginFileInstallProgress, type PluginFileInstallModel } from './plugins-file-install'
-import type { ScriptPackage, ScriptRecommendation } from '../../../ui-shared/plugins'
-import type { HostState, PackSummary, PluginOperation, PluginUpdate, PluginsPayload, StorePlugin } from './plugins-types'
+import type { HostState, PluginOperation, PluginUpdate, PluginsPayload, StorePlugin } from './plugins-types'
 import { t } from '../i18n'
 import type { ScriptPluginsController } from '../../../ui-shared/plugins-scripts-controller'
 import { PluginStreamFooter, type PluginStreamState } from '../../../ui-shared/plugins-stream-footer'
-import { PLUGIN_GRID_CLASS, type PluginViewMode, type ThirdPartyPrepareInput } from '../../../ui-shared/plugins-store'
+import {
+  PLUGIN_GRID_CLASS,
+  type PluginSourceBucket,
+  type PluginViewMode,
+  type ThirdPartyPrepareInput,
+} from '../../../ui-shared/plugins-store'
 import { PluginPageToolbar, type PluginSortKey } from './plugins-toolbar'
-import { pluginRailSubtitle, pluginRailTitle, showsProviderPanel, type PluginRailKey } from './plugins-rail'
+import { pluginRailSubtitle, pluginRailTitle, type CollectorScope, type PluginRailKey } from './plugins-rail'
 import type { PluginBatchItem } from '../../../ui-shared/plugins-batch-items'
 import type { PluginBatchModel } from '../../../ui-shared/plugins-batch-runner'
 import { PluginBatchProgress, PluginBatchToolbar } from '../../../ui-shared/plugins-batch-view'
@@ -19,14 +23,24 @@ import { PluginCatalogStatus } from '../../../ui-shared/plugins-catalog-status'
 import { ScriptCatalogStatus } from '../../../ui-shared/plugins-script-catalog'
 import { ScriptOperationCard } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import type { PluginCategoryFilter, ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
+import type { ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { TaskPluginsSection } from '../../../ui-shared/task-plugins-section'
 import type { PluginsTaskData } from './plugins-scheduled-pane'
-import { LocalCollectorsSection, type PluginsCollectorData } from './plugins-collectors-pane'
-import { PluginErrorBanner, type PluginErrorBannerState } from '../../../ui-shared/plugins-error-banner'
 import {
-  PluginOverviewFilterBar, PluginProvidersFilterBar, PluginStatusFilterBar, type OverviewTypeFilter,
+  LocalCollectorsSection,
+  type CollectorSourceSlice,
+  type PluginsCollectorData,
+} from './plugins-collectors-pane'
+import { PluginErrorBanner, type PluginErrorBannerState } from '../../../ui-shared/plugins-error-banner'
+import type { PluginNotes } from './plugins-notes'
+import { openExternal } from './update-shared'
+import {
+  PluginCategoryFilterBar,
+  PluginOverviewFilterBar,
+  PluginProvidersFilterBar,
+  type OverviewDeviceFilter,
+  type OverviewTypeFilter,
 } from './plugins-filter-bar'
 
 function GroupHeading({ title, count }: { title: string; count: number }) {
@@ -41,6 +55,9 @@ function GroupHeading({ title, count }: { title: string; count: number }) {
 export function PluginsGalleryPane({
   rail,
   remoteMode = false,
+  remoteServerName = '',
+  collectorScope,
+  overviewDevice,
   payload,
   storeLoading = false,
   host,
@@ -52,7 +69,6 @@ export function PluginsGalleryPane({
   deferredKeyword,
   deferredSearch,
   sortBy,
-  category,
   viewMode,
   selecting,
   selected,
@@ -63,21 +79,22 @@ export function PluginsGalleryPane({
   unpublishedCount,
   showCustomSources,
   overviewType,
+  overviewProviderCount,
+  overviewTaskCount,
+  overviewCollectorCount,
   providerFilters,
   providerCounts,
   taskStatus,
+  taskSource,
   collectorStatus,
-  clientCollectorStatus,
+  collectorSource,
   taskData,
   collectorData,
   clientCollectorData,
-  taskUpdatable,
-  collectorUpdatable,
   matchingTasksCount,
   matchingCollectorsCount,
   effectiveTaskStatus,
   effectiveCollectorStatus,
-  effectiveClientCollectorStatus,
   filteredRows,
   visibleRows,
   stream,
@@ -100,15 +117,17 @@ export function PluginsGalleryPane({
   scriptRequest,
   onSelectRail,
   onOverviewTypeChange,
+  onOverviewDeviceChange,
+  onCollectorScopeChange,
   onProviderFiltersChange,
   onResetProviderFilters,
   onManageCustomSources,
   onTaskStatusChange,
+  onTaskSourceChange,
   onCollectorStatusChange,
-  onClientCollectorStatusChange,
+  onCollectorSourceChange,
   onSearch,
   onSort,
-  onCategory,
   onViewMode,
   onToggleSelectMode,
   onChangeSelection,
@@ -131,6 +150,7 @@ export function PluginsGalleryPane({
   onInstallStore,
   onOpenStoreDetails,
   onShowStoreNotes,
+  onOpenNotes,
   onTaskNotify,
   onPrepareThirdParty,
   onPrepareClientThirdParty,
@@ -139,6 +159,9 @@ export function PluginsGalleryPane({
 }: {
   rail: PluginRailKey
   remoteMode?: boolean
+  remoteServerName?: string
+  collectorScope: CollectorScope
+  overviewDevice: OverviewDeviceFilter
   payload: PluginsPayload | null
   storeLoading?: boolean
   host: HostState | undefined
@@ -150,7 +173,6 @@ export function PluginsGalleryPane({
   deferredKeyword: string
   deferredSearch: string
   sortBy: PluginSortKey
-  category: PluginCategoryFilter
   viewMode: PluginViewMode
   selecting: boolean
   selected: Set<string>
@@ -161,21 +183,22 @@ export function PluginsGalleryPane({
   unpublishedCount: number
   showCustomSources: boolean
   overviewType: OverviewTypeFilter
+  overviewProviderCount: number
+  overviewTaskCount: number
+  overviewCollectorCount: number
   providerFilters: ProviderFilterState
   providerCounts: ProviderCounts
   taskStatus: PluginStatusFilter
+  taskSource: PluginSourceBucket
   collectorStatus: PluginStatusFilter
-  clientCollectorStatus: PluginStatusFilter
+  collectorSource: PluginSourceBucket
   taskData: PluginsTaskData
   collectorData: PluginsCollectorData
   clientCollectorData: PluginsCollectorData
-  taskUpdatable: number
-  collectorUpdatable: number
   matchingTasksCount: number
   matchingCollectorsCount: number
   effectiveTaskStatus: PluginStatusFilter
   effectiveCollectorStatus: PluginStatusFilter
-  effectiveClientCollectorStatus: PluginStatusFilter
   filteredRows: UnifiedPluginRow[]
   visibleRows: UnifiedPluginRow[]
   stream: PluginStreamState
@@ -198,15 +221,17 @@ export function PluginsGalleryPane({
   scriptRequest: (path: string, body: Record<string, unknown>) => Promise<unknown>
   onSelectRail: (next: PluginRailKey) => void
   onOverviewTypeChange: (next: OverviewTypeFilter) => void
+  onOverviewDeviceChange: (next: OverviewDeviceFilter) => void
+  onCollectorScopeChange: (next: CollectorScope) => void
   onProviderFiltersChange: (patch: Partial<ProviderFilterState>) => void
   onResetProviderFilters: () => void
   onManageCustomSources: () => void
   onTaskStatusChange: (next: PluginStatusFilter) => void
+  onTaskSourceChange: (next: PluginSourceBucket) => void
   onCollectorStatusChange: (next: PluginStatusFilter) => void
-  onClientCollectorStatusChange: (next: PluginStatusFilter) => void
+  onCollectorSourceChange: (next: PluginSourceBucket) => void
   onSearch: (value: string) => void
   onSort: (value: PluginSortKey) => void
-  onCategory: (value: PluginCategoryFilter) => void
   onViewMode: (value: PluginViewMode) => void
   onToggleSelectMode: () => void
   onChangeSelection: (keys: string[], checked: boolean) => void
@@ -229,6 +254,7 @@ export function PluginsGalleryPane({
   onInstallStore: (item: StorePlugin) => void
   onOpenStoreDetails: (item: StorePlugin) => void
   onShowStoreNotes: (item: StorePlugin) => void
+  onOpenNotes: (notes: PluginNotes) => void
   onTaskNotify: (message: string, kind?: 'ok' | 'err') => void
   onPrepareThirdParty: (input: ThirdPartyPrepareInput) => void
   onPrepareClientThirdParty: (input: ThirdPartyPrepareInput) => void
@@ -239,18 +265,25 @@ export function PluginsGalleryPane({
   const isErrorRail = rail === 'error'
   const isProvidersRail = rail === 'providers'
   const isScheduledRail = rail === 'scheduled'
-  const isCollectorRail = rail === 'local-collectors'
-  const isClientCollectorRail = rail === 'client-collectors'
+  const isCollectorRail = rail === 'collectors'
   const checking = busy === 'check' || catalog?.checking === true
 
-  // 提供商面板是否可见 —— 与 plugins-rail 的共享判定同源（筛选侧也要用）。
-  const showProvidersSection = showsProviderPanel(rail, overviewType)
-  const showTasksSection = isScheduledRail || (isOverviewRail && (overviewType === 'all' || overviewType === 'scheduled'))
-  const showCollectorsSection = isCollectorRail || isErrorRail || (isOverviewRail && (overviewType === 'all' || overviewType === 'local-collectors'))
+  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
+  const includeClientInOverview = remoteMode && overviewDevice !== 'server'
+
+  const showProvidersSection = isProvidersRail || isErrorRail
+    || (isOverviewRail && includeServerInOverview && (overviewType === 'all' || overviewType === 'providers'))
+  const showTasksSection = isScheduledRail
+    || (isOverviewRail && includeServerInOverview && (overviewType === 'all' || overviewType === 'scheduled'))
+  const showCollectorsSection = isCollectorRail || isErrorRail
+    || (isOverviewRail && (overviewType === 'all' || overviewType === 'collectors'))
   const isGroupedOverview = isOverviewRail && overviewType === 'all'
 
-  const groupedTotalCount = filteredRows.length + matchingTasksCount + matchingCollectorsCount
+  const visibleProvidersCount = showProvidersSection ? filteredRows.length : 0
+  const visibleTasksCount = showTasksSection ? matchingTasksCount : 0
+  const groupedTotalCount = visibleProvidersCount + visibleTasksCount + matchingCollectorsCount
   const errorTotalCount = filteredRows.length + matchingCollectorsCount
+
   const hasProviderFilters = providerFilters.ecosystem !== 'all'
     || providerFilters.agent2apiTier !== 'all'
     || providerFilters.magpieTier !== 'all'
@@ -271,7 +304,63 @@ export function PluginsGalleryPane({
   const showUnifiedOverviewEmpty = isGroupedOverview && payload !== null && groupedTotalCount === 0 && !unmatchedScriptOperation
   const showErrorEmpty = isErrorRail && payload !== null && errorTotalCount === 0 && !unmatchedScriptOperation
   const showStandaloneProviderEmpty = (isProvidersRail || (isOverviewRail && overviewType === 'providers'))
-    && payload !== null && filteredRows.length === 0 && !unmatchedScriptOperation && !(isProvidersRail && storeLoading)
+    && payload !== null && visibleProvidersCount === 0 && !unmatchedScriptOperation && !(isProvidersRail && storeLoading)
+
+  const serverCollectorSlice = React.useMemo<CollectorSourceSlice>(() => ({
+    scope: 'server',
+    apiBase: '/api/local-collectors',
+    payload: collectorData.payload,
+    onRefresh: async () => {
+      await collectorData.refresh()
+      void window.wbAgentPanel?.refreshLocalDirect?.()
+    },
+    onPrepareThirdParty,
+    onOpenLocalDirect: () => {
+      bridge().wbApp?.showPage?.('agent')
+      window.wbAgentPanel?.openLocalDirect?.('server')
+    },
+  }), [collectorData, onPrepareThirdParty])
+
+  const clientCollectorSlice = React.useMemo<CollectorSourceSlice>(() => ({
+    scope: 'client',
+    apiBase: '/api/client-collectors',
+    payload: clientCollectorData.payload,
+    onRefresh: async () => {
+      await clientCollectorData.refresh()
+      void window.wbAgentPanel?.refreshLocalDirect?.()
+    },
+    onPrepareThirdParty: onPrepareClientThirdParty,
+    onOpenLocalDirect: () => {
+      bridge().wbApp?.showPage?.('agent')
+      window.wbAgentPanel?.openLocalDirect?.('client')
+    },
+  }), [clientCollectorData, onPrepareClientThirdParty])
+
+  const activeCollectorSlices = React.useMemo<CollectorSourceSlice[]>(() => {
+    if (isCollectorRail) {
+      return [remoteMode && collectorScope === 'client' ? clientCollectorSlice : serverCollectorSlice]
+    }
+    if (isErrorRail) {
+      return remoteMode ? [clientCollectorSlice, serverCollectorSlice] : [serverCollectorSlice]
+    }
+    const list: CollectorSourceSlice[] = []
+    if (includeClientInOverview) list.push(clientCollectorSlice)
+    if (includeServerInOverview) list.push(serverCollectorSlice)
+    return list
+  }, [
+    isCollectorRail, isErrorRail, remoteMode, collectorScope,
+    includeClientInOverview, includeServerInOverview,
+    clientCollectorSlice, serverCollectorSlice,
+  ])
+
+  const activeCollectorDataForFilter = remoteMode && collectorScope === 'client'
+    ? clientCollectorData
+    : collectorData
+
+  const handleOpenCollectorSync = React.useCallback(() => {
+    bridge().wbApp?.showPage?.('agent')
+    window.wbAgentPanel?.openLocalDirect?.(remoteMode && collectorScope === 'client' ? 'client' : 'server')
+  }, [remoteMode, collectorScope])
 
   const renderRow = (row: UnifiedPluginRow) => {
     const selectionDisabled = locked || batchItemByKey.get(row.selectionKey)?.active === true
@@ -320,28 +409,27 @@ export function PluginsGalleryPane({
     <div className='plugins-main-pane'>
       <div className='plugins-fixed-area'>
         <PluginPageToolbar
-          title={pluginRailTitle(rail, remoteMode)}
+          title={pluginRailTitle(rail)}
           count={toolbarCount}
-          subtitle={pluginRailSubtitle(rail, remoteMode)}
+          subtitle={pluginRailSubtitle(rail, remoteMode, remoteServerName, collectorScope)}
           search={search}
           sort={sortBy}
-          category={category}
           viewMode={viewMode}
           selecting={selecting}
           locked={locked}
           checking={checking}
           scheduledMode={isScheduledRail}
-          collectorMode={isCollectorRail || isClientCollectorRail}
-          showProviderTools={showProvidersSection}
+          collectorMode={isCollectorRail}
+          showProviderTools={showProvidersSection || showTasksSection || showCollectorsSection}
           updateCount={pendingUpdatesCount}
           updateDisabled={locked || active || scripts?.operation.active === true}
           onSearch={onSearch}
           onSort={onSort}
-          onCategory={onCategory}
           onViewMode={onViewMode}
           onSelect={onToggleSelectMode}
           onUpdateAll={onUpdateAll}
           onTaskCreate={onTaskCreate}
+          onOpenCollectorSync={handleOpenCollectorSync}
           onInstall={onOpenInstall}
           onMissing={onOpenMissing}
           onRefresh={onRefreshStore}
@@ -362,11 +450,14 @@ export function PluginsGalleryPane({
         {isOverviewRail ? (
           <PluginOverviewFilterBar
             value={overviewType}
-            providerCount={rail === 'updatable' ? providerCounts.updatable : providerCounts.installed}
-            scheduledCount={rail === 'updatable' ? taskUpdatable : taskData.installedCount}
-            collectorCount={rail === 'updatable' ? collectorUpdatable : collectorData.installedCount}
-            collectorLabel={remoteMode ? t('服务器采集') : t('本机采集')}
+            providerCount={overviewProviderCount}
+            scheduledCount={overviewTaskCount}
+            collectorCount={overviewCollectorCount}
+            remoteMode={remoteMode}
+            remoteServerName={remoteServerName}
+            device={overviewDevice}
             onChange={onOverviewTypeChange}
+            onDeviceChange={onOverviewDeviceChange}
           />
         ) : null}
 
@@ -382,42 +473,40 @@ export function PluginsGalleryPane({
         ) : null}
 
         {isScheduledRail ? (
-          <PluginStatusFilterBar
-            ariaLabel={t('任务插件筛选')}
+          <PluginCategoryFilterBar
+            ariaLabel={t('任务插件来源筛选')}
+            source={taskSource}
+            sourceCounts={taskData.sourceCounts}
+            showCustomSources={showCustomSources}
             status={taskStatus}
-            totalCount={taskData.totalCount}
-            installedCount={taskData.installedCount}
-            storeUninstalledCount={taskData.storeUninstalledCount}
-            updatableCount={taskData.updatableCount}
+            onSourceChange={onTaskSourceChange}
             onStatusChange={onTaskStatusChange}
+            onManageCustomSources={onManageCustomSources}
           />
         ) : null}
 
         {isCollectorRail ? (
-          <PluginStatusFilterBar
-            ariaLabel={remoteMode ? t('服务器采集筛选') : t('本机采集筛选')}
+          <PluginCategoryFilterBar
+            ariaLabel={t('用量采集插件来源筛选')}
+            source={collectorSource}
+            sourceCounts={activeCollectorDataForFilter.sourceCounts}
+            showCustomSources={showCustomSources}
             status={collectorStatus}
-            totalCount={collectorData.totalCount}
-            installedCount={collectorData.installedCount}
-            storeUninstalledCount={collectorData.storeUninstalledCount}
-            updatableCount={collectorData.updatableCount}
+            remoteMode={remoteMode}
+            remoteServerName={remoteServerName}
+            collectorScope={collectorScope}
+            clientInstalledCount={clientCollectorData.installedCount}
+            clientTotalCount={clientCollectorData.totalCount}
+            serverInstalledCount={collectorData.installedCount}
+            serverTotalCount={collectorData.totalCount}
+            onSourceChange={onCollectorSourceChange}
             onStatusChange={onCollectorStatusChange}
+            onCollectorScopeChange={onCollectorScopeChange}
+            onManageCustomSources={onManageCustomSources}
           />
         ) : null}
 
-        {isClientCollectorRail ? (
-          <PluginStatusFilterBar
-            ariaLabel={t('当前电脑采集筛选')}
-            status={clientCollectorStatus}
-            totalCount={clientCollectorData.totalCount}
-            installedCount={clientCollectorData.installedCount}
-            storeUninstalledCount={clientCollectorData.storeUninstalledCount}
-            updatableCount={clientCollectorData.updatableCount}
-            onStatusChange={onClientCollectorStatusChange}
-          />
-        ) : null}
-
-        {showProvidersSection && selecting ? (
+        {(showProvidersSection || showTasksSection || showCollectorsSection) && selecting ? (
           <PluginBatchToolbar
             items={batchItems}
             visibleKeys={selectableVisibleKeys}
@@ -476,7 +565,7 @@ export function PluginsGalleryPane({
             {rail === 'updatable' && !deferredKeyword ? null : (
               <EmptyDescription>
                 {rail === 'installed' && !deferredKeyword
-                  ? t('可以从左侧「提供商」「定时任务」「本机采集」挑选并安装需要的插件。')
+                  ? t('可以从左侧「提供商」「定时任务」「用量采集」挑选并安装需要的插件。')
                   : t('试试更换搜索词，或切换到其他插件分类查看。')}
               </EmptyDescription>
             )}
@@ -585,6 +674,9 @@ export function PluginsGalleryPane({
           payload={taskData.payload}
           status={effectiveTaskStatus}
           query={deferredSearch}
+          sourceFilter={isScheduledRail ? taskSource : 'all'}
+          viewMode={viewMode}
+          sortBy={sortBy}
           request={api}
           refresh={taskData.refresh}
           jobCounts={taskData.jobCounts}
@@ -594,8 +686,14 @@ export function PluginsGalleryPane({
           sectionHeader={isGroupedOverview ? <GroupHeading title={t('定时任务')} count={matchingTasksCount} /> : undefined}
           scrollRef={listRef}
           createRequest={taskCreateRequest}
+          selecting={selecting}
+          selected={selected}
+          selectionDisabled={locked}
+          onToggleSelect={onToggleSelect}
           onInstallPlugin={onOpenInstall}
           onPrepareThirdParty={onPrepareThirdParty}
+          onOpenNotes={onOpenNotes}
+          onOpenExternal={openExternal}
           t={t}
           notify={onTaskNotify}
           onOpenScheduledPage={onOpenScheduledPage}
@@ -603,50 +701,28 @@ export function PluginsGalleryPane({
 
         {showCollectorsSection ? (
           <LocalCollectorsSection
-            payload={collectorData.payload}
-            apiBase='/api/local-collectors'
-            scope='server'
+            slices={activeCollectorSlices}
             query={deferredSearch}
             status={effectiveCollectorStatus}
+            sourceFilter={isCollectorRail ? collectorSource : 'all'}
+            viewMode={viewMode}
+            sortBy={sortBy}
             onlyErrored={isErrorRail}
             hideEmpty={isGroupedOverview || isErrorRail}
+            showScopeTag={remoteMode && !isCollectorRail && overviewDevice === 'all'}
+            remoteMode={remoteMode}
+            remoteServerName={remoteServerName}
             sectionHeader={isGroupedOverview || (isErrorRail && filteredRows.length > 0)
-              ? <GroupHeading title={remoteMode ? t('服务器采集') : t('本机采集')} count={matchingCollectorsCount} />
+              ? <GroupHeading title={t('用量采集')} count={matchingCollectorsCount} />
               : undefined}
             locked={locked}
+            selecting={selecting}
+            selected={selected}
+            selectionDisabled={locked}
+            onToggleSelect={onToggleSelect}
             resolveIcon={resolveIcon}
-            onRefresh={async () => {
-              await collectorData.refresh()
-              void window.wbAgentPanel?.refreshLocalDirect?.()
-            }}
             onFileInstall={onOpenInstall}
-            onPrepareThirdParty={onPrepareThirdParty}
-            onOpenLocalDirect={() => {
-              bridge().wbApp?.showPage?.('agent')
-              window.wbAgentPanel?.openLocalDirect?.('server')
-            }}
-          />
-        ) : null}
-
-        {isClientCollectorRail ? (
-          <LocalCollectorsSection
-            payload={clientCollectorData.payload}
-            apiBase='/api/client-collectors'
-            scope='client'
-            query={deferredSearch}
-            status={effectiveClientCollectorStatus}
-            locked={locked}
-            resolveIcon={resolveIcon}
-            onRefresh={async () => {
-              await clientCollectorData.refresh()
-              void window.wbAgentPanel?.refreshLocalDirect?.()
-            }}
-            onFileInstall={onOpenInstall}
-            onPrepareThirdParty={onPrepareClientThirdParty}
-            onOpenLocalDirect={() => {
-              bridge().wbApp?.showPage?.('agent')
-              window.wbAgentPanel?.openLocalDirect?.('client')
-            }}
+            onOpenNotes={onOpenNotes}
           />
         ) : null}
 
