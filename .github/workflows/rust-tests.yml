@@ -37,7 +37,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 显式钉在 macos-26（与构建仓库一致），避开 macos-latest 通配标签在 arm64 池排队过长甚至被取消的问题
+        # 显式钉在 macos-26（与构建仓库一致），避开 macos-latest 通配标签在 arm64 池排队过长甚至被取消的问题。
+        # 2026-12-11：偶发 macos-26 job 被 runner 直接 cancelled（同 run 的 ubuntu/windows 均通过），重推一次即可恢复。
         os: [ubuntu-latest, windows-latest, macos-26]
     steps:
       - uses: actions/checkout@v7
