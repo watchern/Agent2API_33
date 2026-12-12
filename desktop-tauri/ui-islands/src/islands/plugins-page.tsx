@@ -21,7 +21,7 @@ import { subscribePluginDiagnostics, takePluginDiagnostics } from '../../../ui-s
 import { getPluginStartup, subscribePluginStartup } from '../../../ui-shared/plugin-startup'
 import { openExternal } from './update-shared'
 import type { PluginSortKey } from './plugins-toolbar'
-import { normalizePluginRailKey, PluginCategoryRail, showsProviderPanel, type CollectorScope, type PluginRailKey } from './plugins-rail'
+import { normalizePluginRailKey, PluginCategoryRail, type CollectorScope, type PluginRailKey } from './plugins-rail'
 import {
   applicablePluginItems,
   collectorBatchItems,
@@ -33,7 +33,7 @@ import { usePluginBatch } from '../../../ui-shared/plugins-batch-runner'
 import { usePluginStream } from '../../../ui-shared/plugins-stream-footer'
 import { scriptOperationMatches } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import { filterAndSortRows, type PluginCategoryFilter, type ProviderFilterState } from './plugins-rows'
+import { filterAndSortRows, type ProviderFilterState } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { usePluginsTaskData } from './plugins-scheduled-pane'
 import { usePluginsCollectorData } from './plugins-collectors-pane'
@@ -53,7 +53,6 @@ const DEFAULT_PROVIDER_FILTERS: ProviderFilterState = {
   magpieTier: 'all',
   onlyTrusted: false,
   installStatus: 'all',
-  pluginCategory: 'all',
 }
 
 type ConditionalPluginsResponse =
@@ -588,12 +587,9 @@ function PluginsPage(): React.ReactElement {
   }, [payload, mergedRailCounts.updatable])
 
   const deferredKeyword = deferredSearch.trim().toLocaleLowerCase()
-  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
-  // 与 gallery pane 共用同一条「面板可见」判定（含设备筛选维度）
-  const categoryFilterEnabled = showsProviderPanel(rail, overviewType, includeServerInOverview)
   const filteredRows = React.useMemo(
-    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled),
-    [allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled],
+    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy),
+    [allRows, rail, providerFilters, deferredKeyword, sortBy],
   )
   const streamResetKey = React.useMemo(
     () => JSON.stringify([rail, overviewType, providerFilters, deferredKeyword, sortBy]),
@@ -643,6 +639,7 @@ function PluginsPage(): React.ReactElement {
     ? collectorStatus
     : rail === 'updatable' ? 'updatable' : 'installed'
 
+  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
   const includeClientInOverview = remoteMode && overviewDevice !== 'server'
 
   const taskBatchList = React.useMemo(
@@ -1031,7 +1028,6 @@ function PluginsPage(): React.ReactElement {
         deferredKeyword={deferredKeyword}
         deferredSearch={deferredSearch}
         sortBy={sortBy}
-        category={providerFilters.pluginCategory}
         viewMode={viewMode}
         selecting={selecting}
         selected={selected}
@@ -1102,7 +1098,6 @@ function PluginsPage(): React.ReactElement {
         onCollectorSourceChange={setCollectorSource}
         onSearch={setSearch}
         onSort={setSortBy}
-        onCategory={next => updateProviderFilters({ pluginCategory: next })}
         onViewMode={setViewMode}
         onToggleSelectMode={handleToggleSelectMode}
         onChangeSelection={changeSelection}
