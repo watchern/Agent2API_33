@@ -6,6 +6,7 @@ import {
 import { PluginPageTools } from './plugins-page-tools'
 import { t } from '../i18n'
 import type { PluginViewMode } from '../../../ui-shared/plugins-store'
+import type { PluginCategoryFilter } from './plugins-rows'
 
 export type PluginSortKey = 'default' | 'installed-first' | 'downloads' | 'stars' | 'name'
 
@@ -19,12 +20,23 @@ function sortLabel(sort: PluginSortKey): string {
   }
 }
 
+/** 分类下拉框文案：web/agent 是技术形态术语，展示用大驼峰 Web/Agent。 */
+function categoryLabel(category: PluginCategoryFilter): string {
+  switch (category) {
+    case 'all': return t('全部')
+    case 'web': return 'Web'
+    case 'agent': return 'Agent'
+  }
+}
+
 export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   title,
   count,
   subtitle,
   search,
   sort,
+  category = 'all',
+  showCategoryFilter = false,
   viewMode,
   selecting,
   locked,
@@ -36,6 +48,7 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   updateDisabled,
   onSearch,
   onSort,
+  onCategory,
   onViewMode,
   onSelect,
   onUpdateAll,
@@ -53,6 +66,8 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   subtitle?: string
   search: string
   sort: PluginSortKey
+  category?: PluginCategoryFilter
+  showCategoryFilter?: boolean
   viewMode: PluginViewMode
   selecting: boolean
   locked: boolean
@@ -64,6 +79,7 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
   updateDisabled: boolean
   onSearch(value: string): void
   onSort(value: PluginSortKey): void
+  onCategory(value: PluginCategoryFilter): void
   onViewMode(value: PluginViewMode): void
   onSelect(): void
   onUpdateAll(): void
@@ -94,6 +110,22 @@ export const PluginPageToolbar = React.memo(function PluginPageToolbar({
           aria-label={scheduledMode ? t('搜索任务插件') : t('搜索插件')}
           onValueChange={onSearch}
         />
+
+        {showCategoryFilter ? (
+          <Select
+            value={category}
+            onValueChange={next => { if (next) onCategory(next as PluginCategoryFilter) }}
+          >
+            <SelectTrigger className='h-[28px] w-[92px] px-2 text-xs' aria-label={t('插件分类')}>
+              <SelectValue>{categoryLabel(category)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='all'>{t('全部')}</SelectItem>
+              <SelectItem value='web'>Web</SelectItem>
+              <SelectItem value='agent'>Agent</SelectItem>
+            </SelectContent>
+          </Select>
+        ) : null}
 
         <Select value={sort} onValueChange={next => { if (next) onSort(next as PluginSortKey) }}>
           <SelectTrigger className='h-[28px] w-[108px] px-2 text-xs' aria-label={t('排序方式')}>

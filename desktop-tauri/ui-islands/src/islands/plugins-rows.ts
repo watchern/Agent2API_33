@@ -23,12 +23,35 @@ export type ProviderEcosystemFilter = 'all' | 'agent2api' | 'magpie' | 'custom'
 export type Agent2ApiTierFilter = 'all' | 'official' | 'community'
 export type MagpieTierFilter = 'all' | 'official' | 'recommended' | 'community'
 
+/** 插件分类筛选：全部 / web / agent。脚本类一律算 agent。 */
+export type PluginCategoryFilter = 'all' | 'web' | 'agent'
+
+/** 行的实际分类：web / agent / 其它（定时任务、本机采集等非提供商插件）。 */
+export type PluginRowCategory = 'web' | 'agent' | 'other'
+
+function normalizeRowCategory(raw: string | null | undefined): PluginRowCategory | null {
+  const value = (raw || '').trim().toLowerCase()
+  if (value === 'web') return 'web'
+  if (value === 'agent' || value === 'provider') return 'agent'
+  return null
+}
+
+export function storeItemCategory(item: StorePlugin): PluginRowCategory | null {
+  return normalizeRowCategory(item.category)
+}
+
+export function packCategory(pack: PackSummary): PluginRowCategory {
+  return normalizeRowCategory(pack.providerCategory) ?? 'agent'
+}
+
 export type ProviderFilterState = {
   ecosystem: ProviderEcosystemFilter
   agent2apiTier: Agent2ApiTierFilter
   magpieTier: MagpieTierFilter
   onlyTrusted: boolean
   installStatus: PluginStatusFilter
+  /** 分类筛选（全部 / web / agent）。默认 'all'，不改变既有行为。 */
+  pluginCategory: PluginCategoryFilter
 }
 
 export type ProviderCounts = {
@@ -62,6 +85,7 @@ export type UnifiedPluginRow = (
   stars: number
   downloads: number
   searchText: string
+  category: PluginRowCategory
 }
 
 const zhCollator = new Intl.Collator('zh-CN')
@@ -215,6 +239,8 @@ export function buildUnifiedRows({
       stars: typeof entry?.stars === 'number' && Number.isFinite(entry.stars) ? entry.stars : 0,
       downloads: typeof entry?.downloads === 'number' && Number.isFinite(entry.downloads) ? entry.downloads : 0,
       searchText,
+      // 商店条目优先，否则按 pack.json 缺省 agent
+      category: (entry ? storeItemCategory(entry) : null) ?? packCategory(pack),
     })
   }
 
@@ -245,6 +271,7 @@ export function buildUnifiedRows({
       stars: typeof item.stars === 'number' && Number.isFinite(item.stars) ? item.stars : 0,
       downloads: typeof item.downloads === 'number' && Number.isFinite(item.downloads) ? item.downloads : 0,
       searchText,
+      category: storeItemCategory(item) ?? 'agent',
     })
   }
 
@@ -281,6 +308,8 @@ export function buildUnifiedRows({
         ? pack.downloads
         : (typeof matched?.downloads === 'number' && Number.isFinite(matched.downloads) ? matched.downloads : 0),
       searchText,
+      // 脚本类没有 web/agent 之分，一律算 agent
+      category: 'agent',
     })
   }
 
@@ -309,6 +338,8 @@ export function buildUnifiedRows({
       stars: typeof item.stars === 'number' && Number.isFinite(item.stars) ? item.stars : 0,
       downloads: typeof item.downloads === 'number' && Number.isFinite(item.downloads) ? item.downloads : 0,
       searchText,
+      // 脚本推荐项无 web/agent 之分
+      category: 'agent',
     })
   }
 
@@ -383,6 +414,7 @@ export function filterAndSortRows(
   filters: ProviderFilterState,
   keyword: string,
   sortBy: PluginSortKey,
+  categoryFilterEnabled = true,
 ): UnifiedPluginRow[] {
   const filtered = allRows.filter(row => {
     if (rail === 'installed' && !row.installed) return false
@@ -390,6 +422,7 @@ export function filterAndSortRows(
     if (rail === 'error' && !(row.installed && row.errored)) return false
     if (rail === 'providers' && !matchesProviderFilters(row, filters)) return false
     if (rail === 'scheduled' || rail === 'collectors') return false
+    if (categoryFilterEnabled && filters.pluginCategory !== 'all' && row.category !== filters.pluginCategory) return false
     return !keyword || row.searchText.includes(keyword)
   })
   return sortRows(filtered, sortBy)

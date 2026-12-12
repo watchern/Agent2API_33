@@ -15,6 +15,23 @@ export type PluginRailKey =
 
 export type CollectorScope = 'client' | 'server'
 
+/**
+ * 是否显示「提供商面板」（分类筛选只在这里出现）。
+ *
+ * 定时任务与用量采集是另外两类插件，没有 web/agent 的说法，概览页按设备
+ * 筛选时也可能整体隐藏服务器侧提供商 —— 筛选开关必须与面板可见性同步，
+ * 否则会出现「下拉框能选、列表不动」。
+ */
+export function showsProviderPanel(
+  key: PluginRailKey,
+  overviewType: 'all' | 'providers' | 'scheduled' | 'collectors',
+  includeServerInOverview = true,
+): boolean {
+  if (key === 'providers' || key === 'error') return true
+  const isOverview = key === 'installed' || key === 'updatable'
+  return isOverview && includeServerInOverview && (overviewType === 'all' || overviewType === 'providers')
+}
+
 export type PluginRailCounts = {
   installed: number
   updatable: number

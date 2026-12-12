@@ -404,11 +404,14 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-/// ── 版本 48：报表 24 小时趋势覆盖索引补齐测速列 ──────────────
-/// 近 24 小时趋势新增「输出速度（tok/s）」折线，重建 `idx_requests_summary` 覆盖
-/// `is_stream` / `decode_tokens` / `decode_ms` / `decode_status` / `duration_ms` /
-/// `first_response_ms`，保持纯索引扫描、避免在共享连接锁内逐行回表。
-pub const SCHEMA_VERSION: i64 = 48;
+/// ── 版本 47：上游 v3.6.7 `task_plugins` 补人机验证两列（fork 顺延到 v55 补偿）──
+/// 上游把 v47 定为 `declares_captcha` / `captcha_allowed` 两列，与本 fork 原 v47
+/// （日志级别列）撞号；旧库 user_version 已走过 47，那条迁移永不执行。fork 侧
+/// v55 幂等补偿这两列。
+/// ── 版本 48：上游 v3.6.7 报表速度覆盖索引（fork 顺延到 v56 补偿）──
+/// 同上撞号，fork 侧 v56 幂等重放 `schema_summary_speed_index.sql`。
+/// fork 原 v47-v52 → v49-v54；新增 v55/v56 补偿上游 v47/v48。
+pub const SCHEMA_VERSION: i64 = 56;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1165,8 +1168,22 @@ fn apply_version(
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
         46 => v46_upgrade_request_ids(conn),
+        // ── 上游 v3.6.7 新增 v47/v48（与 fork 撞号，见 SCHEMA_VERSION 注释）──
         47 => v47_upgrade_task_plugins_captcha(conn),
         48 => conn.execute_batch(include_str!("schema_summary_speed_index.sql")),
+        // ── fork 既有补偿顺延到 v49-v54 ───────────────────────────────
+        // 上游 v3.6.4 的 v46、v3.6.7 的 v47/v48 都与 fork 旧号撞号：
+        // 旧库 user_version 已走过旧号 → 上游迁移永不执行。本 fork 的补偿
+        // 逐次顺延避让，再用末尾的补偿版本兜底（幂等，双保险）。
+        49 => conn.execute_batch(include_str!("schema_logs_level.sql")),
+        50 => ensure_columns_34(conn),
+        51 => ensure_upstream_v33_v35(conn),
+        52 => ensure_upstream_v36_v38(conn),
+        53 => ensure_upstream_v39_v42(conn),
+        54 => ensure_upstream_v46_request_ids(conn),
+        // ── 上游 v47/v48 撞号补偿 ─────────────────────────────────────
+        55 => ensure_upstream_v47_task_plugins_captcha(conn),
+        56 => ensure_upstream_v48_summary_speed_index(conn),
         _ => Ok(()),
     }
 }
@@ -1202,27 +1219,17 @@ fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 版本 47：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+/// 版本 47（上游 v3.6.7）：为 `task_plugins` 补人机验证权限声明与用户开关列。
 fn v47_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
-    let has_declares: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
-        [],
-        |row| row.get(0),
-    )?;
-    let has_allowed: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'captcha_allowed'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_declares == 0 {
-        conn.execute_batch(
-            "ALTER TABLE task_plugins ADD COLUMN declares_captcha INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if has_allowed == 0 {
-        conn.execute_batch(
-            "ALTER TABLE task_plugins ADD COLUMN captcha_allowed INTEGER NOT NULL DEFAULT 1;",
-        )?;
+    for (column, definition) in [
+        ("declares_captcha", "INTEGER NOT NULL DEFAULT 0"),
+        ("captcha_allowed", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if matches!(table_has_column(conn, "task_plugins", column)?, Some(false)) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE task_plugins ADD COLUMN {column} {definition};"
+            ))?;
+        }
     }
     Ok(())
 }
@@ -1429,4 +1436,248 @@ fn reset_model_refresh_cooldown(conn: &Connection) -> rusqlite::Result<()> {
         rusqlite::params![encoded],
     )?;
     Ok(())
+}
+/// 表里有没有这一列（`PRAGMA table_info` 逐行读列名）。
+///
+/// 返回 `Option<bool>`：`Some(true)` = 列在，`Some(false)` = 表在但列不在，
+/// `None` = 表本身不存在。三态是必要的 —— 「表不在」与「列不在」在
+/// `PRAGMA table_info` 下的表现一样（都读不到那一行），但前者不该去 ALTER。
+fn table_has_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<Option<bool>> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    let mut found_table = false;
+    while let Some(row) = rows.next()? {
+        found_table = true;
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(Some(true));
+        }
+    }
+    Ok(if found_table { Some(false) } else { None })
+}
+
+/// 版本 34：按「列在不在」补齐 v30 撞号可能漏跑的加列迁移。
+///
+/// 涉及的列分两组：
+///   · `account_usage_records.diagnostics` —— 上游 v30 的内容。本 fork 旧版
+///     的 v30 撞号后这条整段没跑过，余额查询会报「no such column」。
+///   · `requests.cost_usd` / `cache_creation_tokens` /
+///     `cache_creation_1h_tokens` 与 `request_daily.cost_usd` /
+///     `unpriced_requests` —— 上游 v32 的内容。v32 在撞号后**排在**本 fork
+///     的 v30 之后，所以正常路径都会跑到；但「从 user_version=31 升上来」
+///     这类库（上游谱系中途停在 31）之外的边界情形同样靠这里兜住。
+///
+/// 为什么逐列判断而不是整段重放：`ALTER TABLE ADD COLUMN` 没有
+/// `IF NOT EXISTS` 形式，重复执行会报 "duplicate column name"，整段重放
+/// 因此不能幂等。列的类型与默认值必须与原始迁移**逐字一致**（NOT NULL
+/// 的列要带 DEFAULT，否则旧行插不进去）。
+fn ensure_columns_34(conn: &Connection) -> rusqlite::Result<()> {
+    // (表名, 列名, 列定义)
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("account_usage_records", "diagnostics", "TEXT"),
+        ("requests", "cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "cache_creation_1h_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "cost_usd", "REAL"),
+        ("request_daily", "cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+        ("request_daily", "unpriced_requests", "INTEGER NOT NULL DEFAULT 0"),
+        // 上游 v39（`schema_request_speed.sql`）的四条裸 ALTER。本 fork 的 v39
+        // 曾是「logs 索引 / 补列 / task 补偿」，上游 3.6.2 起把 v39 重新定义为
+        // 「请求测速列」—— 从本 fork 旧库升上来的库已经跑过 v39，这四条永远
+        // 不会再跑，`is_stream` 等列从不存在，而 v43 的局部索引要引用
+        // `is_stream`。v43 里已有一份同款守门（索引要先于它建，必须在那里补）；
+        // 这里再补一份是双保险：万一将来调整迁移顺序，这段仍能兜住。
+        ("requests", "is_stream", "INTEGER"),
+        ("requests", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "decode_tokens", "INTEGER"),
+        ("requests", "decode_ms", "INTEGER"),
+    ];
+    for &(table, column, definition) in COLUMNS {
+        match table_has_column(conn, table, column)? {
+            Some(true) => continue,
+            // 表本身不在（不该发生：这三张表分别由 v1 / v1 / v8 建出来，而 v34
+            // 一定排在它们之后）—— 跳过而不是硬 ALTER，免得报 "no such table"
+            // 把整次迁移卡住。
+            None => continue,
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// 补齐上游 v33/v34/v35 被撞号跳过的对象（v38 幂等补偿迁移）。
+///
+/// 背景：本 fork 旧版的 v33/v34 曾是「logs 索引」和「补列」，上游 3.6.0
+/// 把 v33-v35 重新定义为任务插件 / 隐私脱敏 / 本机直连。从 fork 旧谱系
+/// （user_version=34）升上来的库跳过 v33/v34，于是任务插件三张表与
+/// `requests.privacy_hits` 列永远不在 —— 日志里每 5 秒刷一次
+/// `no such table: task_jobs`，请求统计查询报 `no such column: privacy_hits`。
+///
+/// 手法与 [`ensure_columns_34`] 一致：
+///   · 建表 / 建索引整段来自 `schema_upstream_v33_v35_backfill.sql`，全是
+///     `CREATE ... IF NOT EXISTS`，重复执行是空操作；
+///   · 两条裸 ALTER 用 [`table_has_column`] 逐列守门，缺了才加。列定义与
+///     上游 `schema_privacy_redaction.sql` / `schema_local_direct.sql`
+///     **逐字一致**（NOT NULL 必须带 DEFAULT，否则旧行插不进去）。
+///
+/// 表本身不在时跳过 ALTER 而不是硬加：全新库 / 上游谱系的库该有的都有，
+/// 这里纯属空跑；只有撞号受损的库才真正补东西。
+fn ensure_upstream_v33_v35(conn: &Connection) -> rusqlite::Result<()> {
+    // 三张任务表 + 本机直连两张表及其索引，全是 IF NOT EXISTS，整段重放安全。
+    conn.execute_batch(include_str!("schema_upstream_v33_v35_backfill.sql"))?;
+
+    // 两条裸 ALTER 非幂等，逐列守门。
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("requests", "privacy_hits", "TEXT NOT NULL DEFAULT '[]'"),
+        ("requests", "origin", "TEXT NOT NULL DEFAULT 'gateway'"),
+    ];
+    for &(table, column, definition) in COLUMNS {
+        match table_has_column(conn, table, column)? {
+            Some(true) | None => continue, // 列已在 / 表不在（不该发生）—— 都不 ALTER
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// v42 补偿：v36-v38 在 fork 谱系里被 logs / 补列 / task 占用，旧库跳过了
+/// 上游 3.6.1 的三条迁移。逐条重放，全部幂等。
+fn ensure_upstream_v36_v38(conn: &Connection) -> rusqlite::Result<()> {
+    // v36：数据归正，只 UPDATE 仍带旧占位值的行，重跑没有副作用。
+    local_direct_v36::migrate_local_direct_antigravity(conn)?;
+    // v38：建表 + 建索引都是 IF NOT EXISTS，整段重放安全。
+    conn.execute_batch(include_str!("schema_api_key_usage.sql"))?;
+    // v37：两条裸 ALTER 非幂等，逐列守门。
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("requests", "client_protocol", "TEXT NOT NULL DEFAULT ''"),
+        ("requests", "upstream_protocol", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    for &(table, column, definition) in COLUMNS {
+        match table_has_column(conn, table, column)? {
+            Some(true) | None => continue,
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// 版本 50：补齐 v39 / v42 撞号漏掉的列。
+///
+/// ── 背景 ──────────────────────────────────────────────────────
+/// 本 fork 旧谱系的 v39-v42 是「logs 索引 / 补列 / task 补偿 / 上游 v36-v38
+/// 补偿」，上游 3.6.2 起把 v39-v42 重新定义为「请求测速列 / 汇总索引 /
+/// 任务插件来源列 / 百万级日志索引」。于是**从本 fork 旧库升上来的库
+/// （user_version=42）跑不到上游的 v39 与 v42** —— 那里正是两个版本号，
+/// 上游的迁移被跳过了：
+///
+///   · v39（`schema_request_speed.sql`）四条裸 ALTER：
+///     `requests.is_stream` / `reasoning_tokens` / `decode_tokens` / `decode_ms`。
+///     `is_stream` 是 v43 局部索引 `idx_requests_non_stream_ts` 的条件列 ——
+///     缺列时 v43 建索引直接报 `no such column: is_stream`，**整个迁移
+///     事务回滚、数据库打不开**，网关降级成一堆「数据库不可用」。
+///     v43 里已有一份同款守门（索引必须先于它建），这里是双保险。
+///   · v42（`schema_task_plugins_source.sql`）一条裸 ALTER：
+///     `task_plugins.source_info_json`。缺列时定时任务插件的读写
+///     （`core::task_plugins::store`）会报 `no such column`。
+///
+/// ── 为什么逐列守门 ────────────────────────────────────────────
+/// `ALTER TABLE ADD COLUMN` 没有 `IF NOT EXISTS` 形式，重复执行会报
+/// "duplicate column name"，整段重放因此不能幂等。列的类型与默认值必须与
+/// 原始迁移**逐字一致**。
+fn ensure_upstream_v39_v42(conn: &Connection) -> rusqlite::Result<()> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("requests", "is_stream", "INTEGER"),
+        ("requests", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "decode_tokens", "INTEGER"),
+        ("requests", "decode_ms", "INTEGER"),
+        ("task_plugins", "source_info_json", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    for &(table, column, definition) in COLUMNS {
+        match table_has_column(conn, table, column)? {
+            Some(true) => continue,
+            // 表本身不在（上游谱系里 task_plugins 由 v33 建；缺表说明这个库
+            // 根本没到那一步）—— 跳过而不是硬 ALTER，免得报 "no such table"。
+            None => continue,
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// 版本 52：补齐上游 v46（requests 上下游 request id）漏掉的两列。
+///
+/// 上游 v3.6.4 把 v46 定为「requests 补上下游 request id 两列」，而本 fork
+/// 原先的 v46 已被「日志级别列」占用 —— 两条谱系在 v46 撞号。旧库的
+/// `user_version` 已经走过 46，上游那条迁移**永远不会被执行**，
+/// `downstream_request_id` / `upstream_request_id` 两列不会建出，而上游的
+/// 请求日志要读写它们。
+///
+/// 本 fork 的 v46 已顺延到 v47（见上面的版本分配），上游 v46 在新库上正常
+/// 执行；但**从旧库升上来的库**走不到 v46，这里用补偿兜底。
+///
+/// 两列都是裸 `ALTER TABLE ADD COLUMN`，没有 `IF NOT EXISTS` 形式，重复执行
+/// 会报 "duplicate column name"，因此必须逐列判断、缺了才补。
+fn ensure_upstream_v46_request_ids(conn: &Connection) -> rusqlite::Result<()> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("requests", "downstream_request_id", "TEXT NOT NULL DEFAULT ''"),
+        ("requests", "upstream_request_id", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    for &(table, column, definition) in COLUMNS {
+        match table_has_column(conn, table, column)? {
+            Some(true) | None => continue, // 列已在 / 表不在 —— 都不 ALTER
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// 版本 55：补齐上游 v47（task_plugins 人机验证两列）漏掉的部分。
+///
+/// 上游 v3.6.7 把 v47 定为这两列，而本 fork 的 v47 早已是「日志级别列」——
+/// 撞号。旧库 user_version 已走过 47，上游那条迁移永不执行。fork 的 v47
+/// 已顺延到 v49，这里在末尾用逐列守门的幂等补偿兜底。
+/// 注意：新库会正常执行上游 v47；本补偿对已有列是 no-op。
+fn ensure_upstream_v47_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+    const COLUMNS: &[(&str, &str)] = &[
+        ("declares_captcha", "INTEGER NOT NULL DEFAULT 0"),
+        ("captcha_allowed", "INTEGER NOT NULL DEFAULT 1"),
+    ];
+    for &(column, definition) in COLUMNS {
+        match table_has_column(conn, "task_plugins", column)? {
+            Some(true) | None => continue,
+            Some(false) => {}
+        }
+        conn.execute_batch(&format!(
+            "ALTER TABLE task_plugins ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
+/// 版本 56：重放上游 v48 的 `idx_requests_summary` 覆盖索引。
+///
+/// 上游 v3.6.7 把 v48 定为报表速度覆盖索引，与本 fork 原 v48（ensure_columns_34）
+/// 撞号；旧库走不到上游那条迁移，索引会缺 `is_stream` / `decode_*` 等列，
+/// 近 24 小时趋势的「输出速度」折线会退化成逐行回表。这里在末尾幂等重放
+/// —— SQL 本体是 `DROP INDEX IF EXISTS` + `CREATE INDEX`，天然可重放。
+fn ensure_upstream_v48_summary_speed_index(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(include_str!("schema_summary_speed_index.sql"))
 }
