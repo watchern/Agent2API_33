@@ -692,27 +692,36 @@ fn v57_v58_v59_upstream_request_clear_flags_client_ip_and_report_perf() {
     migrate(&conn).unwrap();
     assert_eq!(version(&conn), SCHEMA_VERSION);
 
-    // 升级后四列补齐，旧行读到默认值
-    for (table, column, expected) in [
-        ("requests", "log_cleared", "0"),
-        ("requests", "stats_cleared", "0"),
-        ("requests", "client_ip", ""),
-    ] {
+    // 升级后四列补齐，旧行读到默认值。清理标志是 INTEGER，client_ip 是 TEXT，
+    // 按各自类型读取（rusqlite 不会把 INTEGER 自动转成 String）。
+    for column in ["log_cleared", "stats_cleared"] {
         let n: i64 = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
+                    "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = '{column}'"
                 ),
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(n, 1, "列 {table}.{column} 应被补出");
-        let value: String = conn
-            .query_row(&format!("SELECT {column} FROM {table} LIMIT 1"), [], |row| row.get(0))
+        assert_eq!(n, 1, "列 requests.{column} 应被补出");
+        let value: i64 = conn
+            .query_row(&format!("SELECT {column} FROM requests LIMIT 1"), [], |row| row.get(0))
             .unwrap();
-        assert_eq!(value, expected, "{table}.{column} 旧行默认值");
+        assert_eq!(value, 0, "requests.{column} 旧行默认值");
     }
+    let client_ip_n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'client_ip'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(client_ip_n, 1, "列 requests.client_ip 应被补出");
+    let client_ip: String = conn
+        .query_row("SELECT client_ip FROM requests LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(client_ip, "", "requests.client_ip 旧行默认值");
     let ip_stats: String = conn
         .query_row(
             "SELECT client_ip_stats FROM request_daily WHERE date = '2026-12-12'",
