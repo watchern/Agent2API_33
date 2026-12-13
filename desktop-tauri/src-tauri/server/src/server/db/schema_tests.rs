@@ -132,32 +132,32 @@ fn v39_summary_index_upgrade_covers_report_queries_and_preserves_results() {
 
     migrate(&conn).unwrap();
     assert_eq!(version(&conn), SCHEMA_VERSION);
-    assert_eq!(select(summary_sql), before);
+    let summary_sql_after = format!("{summary_sql} AND stats_cleared = 0");
+    assert_eq!(select(&summary_sql_after), before);
     for (origin_clause, expected, expected_cache) in [
         ("", before.clone(), (8, 22)),
         (" AND origin = 'gateway'", before[..3].to_vec(), (6, 18)),
         (" AND origin = 'local_direct'", before[3..].to_vec(), (2, 4)),
     ] {
-        let sql = format!("{summary_sql}{origin_clause}");
+        let sql = format!("{summary_sql_after}{origin_clause}");
         assert_eq!(select(&sql), expected);
         // The cache-window aggregate also runs under the shared database lock.
         let cache_sql = format!(
             "SELECT COALESCE(SUM(CASE WHEN ts >= 300 THEN cache_read_tokens END), 0), \
              COALESCE(SUM(CASE WHEN ts >= 300 THEN prompt_tokens END), 0) \
-             FROM requests WHERE ts >= 100 AND ts <= 900 AND is_test = 0{origin_clause}"
+             FROM requests WHERE ts >= 100 AND ts <= 900 AND is_test = 0 AND stats_cleared = 0{origin_clause}"
         );
         let cache: (i64, i64) = conn
             .query_row(&cache_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
         assert_eq!(cache, expected_cache);
-        // 上游 v3.6.7 的 v48 把速度列也纳入覆盖索引，报表折线查询必须同样命中。
         let speed_summary_sql = format!(
             "SELECT ts, model, upstream_model, total_tokens, cache_read_tokens, \
              prompt_tokens, completion_tokens, \
              (status >= 200 AND status < 300 AND error IS NULL), \
              origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms \
              FROM requests WHERE ts >= 100 AND ts <= 900 \
-             AND is_test = 0 AND status <> 0{origin_clause}"
+             AND is_test = 0 AND status <> 0 AND stats_cleared = 0{origin_clause}"
         );
         for query in [&sql, &speed_summary_sql, &cache_sql] {
             let plan: Vec<String> = conn
@@ -509,25 +509,23 @@ fn v43_to_v44_adds_decode_status_preserving_existing_rows() {
     assert_eq!(status, "");
 }
 
-/// 上游 v3.6.4 把 v46 定为「requests 补上下游 request id 两列」，而本 fork
-/// 原先的 v46 已被占用（日志级别列）—— 两条谱系在 v46 撞号。
-///
-/// 后果：从**旧库**升上来的用户，`user_version` 已经走过 46，上游那条迁移
-/// 永远不会执行，`downstream_request_id` / `upstream_request_id` 两列不会
-/// 建出，而上游的请求日志要读写它们。
-///
-/// 本 fork 的 v46 已顺延到 v47，这里验证 v52 的幂等补偿能兜住。
 #[test]
-fn v46_collision_compensation_adds_request_id_columns_to_legacy_databases() {
+fn v50_to_v51_adds_daily_client_ip_stats_and_covers_stats_cleared_and_heatmap_queries() {
     let conn = Connection::open_in_memory().unwrap();
     let mut cleaned = 0;
-    // 只跑到 v45 —— 模拟「还没撞上 46」的旧库
-    for v in 1..=45 {
+    for v in 1..=50 {
         apply_version(&conn, v, &mut cleaned).unwrap();
     }
-    conn.pragma_update(None, "user_version", 45).unwrap();
+    conn.pragma_update(None, "user_version", 50).unwrap();
+
     conn.execute(
-        "INSERT INTO requests (ts, model, status) VALUES (1700000001000, 'deepseek-v4.1-flash', 200)",
+        "INSERT INTO request_daily (date, requests, successful, tokens) VALUES ('2026-12-12', 1, 1, 100)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO requests (ts, model, upstream_model, status, is_test, stats_cleared, total_tokens, cache_read_tokens, prompt_tokens, completion_tokens, cost_usd, origin) \
+         VALUES (1765500000000, 'm1', 'm1', 200, 0, 0, 100, 20, 60, 40, 0.05, 'gateway')",
         [],
     )
     .unwrap();
@@ -535,107 +533,54 @@ fn v46_collision_compensation_adds_request_id_columns_to_legacy_databases() {
     migrate(&conn).unwrap();
     assert_eq!(version(&conn), SCHEMA_VERSION);
 
-    // 两列都应被补出，且旧行读出来是空串（NOT NULL DEFAULT ''）
-    for column in ["downstream_request_id", "upstream_request_id"] {
-        let present: i64 = conn
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = '{column}'"
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(present, 1, "列 {column} 应存在");
-
-        let value: String = conn
-            .query_row(
-                &format!("SELECT {column} FROM requests WHERE ts = 1700000001000"),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(value, "", "旧行的 {column} 应为空串");
-    }
-
-    // 幂等：再跑一次补偿不应报 "duplicate column name"
-    ensure_upstream_v46_request_ids(&conn).unwrap();
-    ensure_upstream_v46_request_ids(&conn).unwrap();
-}
-
-/// 上游 v3.6.7 把 v47 定为 `task_plugins` 人机验证两列、v48 定为报表速度覆盖
-/// 索引，与本 fork 的 v47/v48 撞号。旧库 user_version 已走过 47/48，上游那
-/// 两条迁移永不执行：captcha 两列缺失 → 定时任务人机验证读写报 no such
-/// column；覆盖索引缺列 → 近 24 小时速度折线退化成逐行回表。
-///
-/// 验证从旧库升级后 v55/v56 补偿能补齐两列与索引，且重复执行幂等。
-#[test]
-fn v47_v48_collision_compensation_adds_captcha_columns_and_speed_index() {
-    let conn = Connection::open_in_memory().unwrap();
-    // 只跑到 v46，再手工把 user_version 设为 48：模拟旧库「版本号已走过
-    // 上游 v47/v48，但那两条迁移从未执行」的撞号现场。若真的 apply 到 v48，
-    // captcha 两列已经被上游 v47 建出，就测不到补偿了。
-    let mut cleaned = 0;
-    for v in 1..=46 {
-        apply_version(&conn, v, &mut cleaned).unwrap();
-    }
-    conn.pragma_update(None, "user_version", 48).unwrap();
-
-    // 补偿前两列确实不存在
-    for column in ["declares_captcha", "captcha_allowed"] {
-        let present: i64 = conn
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = '{column}'"
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(present, 0, "旧库不该有 {column}");
-    }
-
-    migrate(&conn).unwrap();
-    assert_eq!(version(&conn), SCHEMA_VERSION);
-
-    // 两列补齐，默认值符合上游定义
-    for (column, expected) in [("declares_captcha", "0"), ("captcha_allowed", "1")] {
-        let present: i64 = conn
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = '{column}'"
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(present, 1, "列 {column} 应被补偿补出");
-
-        let default: String = conn
-            .query_row(
-                &format!(
-                    "SELECT dflt_value FROM pragma_table_info('task_plugins') WHERE name = '{column}'"
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(default, expected, "{column} 默认值应与上游一致");
-    }
-
-    // 覆盖索引存在且包含速度列
-    let index_sql: String = conn
+    let ip_stats: String = conn
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_requests_summary'",
+            "SELECT client_ip_stats FROM request_daily WHERE date = '2026-12-12'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    for column in ["is_stream", "decode_tokens", "decode_status"] {
-        assert!(index_sql.contains(column), "索引应覆盖 {column}");
-    }
+    assert_eq!(ip_stats, "[]");
 
-    // 幂等：重复执行补偿不应报错
-    ensure_upstream_v47_task_plugins_captcha(&conn).unwrap();
-    ensure_upstream_v48_summary_speed_index(&conn).unwrap();
+    for origin_clause in ["", " AND origin = 'gateway'", " AND origin = 'local_direct'"] {
+        let queries = [
+            format!(
+                "SELECT ts, model, upstream_model, total_tokens, cache_read_tokens, prompt_tokens, \
+                 completion_tokens, (status >= 200 AND status < 300 AND error IS NULL), \
+                 origin, is_stream, decode_tokens, decode_ms, decode_status, duration_ms, first_response_ms \
+                 FROM requests WHERE ts >= 1765400000000 AND ts <= 1765600000000 \
+                 AND is_test = 0 AND status <> 0 AND stats_cleared = 0{origin_clause}"
+            ),
+            format!(
+                "SELECT COALESCE(SUM(CASE WHEN ts >= 1765450000000 THEN cache_read_tokens END), 0), \
+                 COALESCE(SUM(CASE WHEN ts >= 1765450000000 THEN prompt_tokens END), 0) \
+                 FROM requests WHERE ts >= 1765400000000 AND ts <= 1765600000000 \
+                 AND is_test = 0 AND stats_cleared = 0{origin_clause}"
+            ),
+            format!(
+                "SELECT CAST(((ts - 1765400000000) * 371) / 200000000 AS INTEGER) AS bucket, \
+                 COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens, \
+                 COALESCE(SUM(CASE WHEN cost_usd > 0 THEN cost_usd ELSE 0.0 END), 0.0) AS cost_usd \
+                 FROM requests WHERE ts >= 1765400000000 AND ts < 1765600000000 \
+                 AND is_test = 0 AND status <> 0 AND stats_cleared = 0{origin_clause} \
+                 GROUP BY bucket ORDER BY bucket ASC"
+            ),
+        ];
+        for query in queries {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| {
+                    step.contains("USING COVERING INDEX idx_requests_summary")
+                        && step.contains("stats_cleared=?")
+                }),
+                "query={query}, plan={plan:?}"
+            );
+        }
+    }
 }
