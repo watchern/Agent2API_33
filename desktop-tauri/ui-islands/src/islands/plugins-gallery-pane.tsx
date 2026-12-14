@@ -14,7 +14,7 @@ import {
   type ThirdPartyPrepareInput,
 } from '../../../ui-shared/plugins-store'
 import { PluginPageToolbar, type PluginSortKey } from './plugins-toolbar'
-import { pluginRailSubtitle, pluginRailTitle, type CollectorScope, type PluginRailKey } from './plugins-rail'
+import { pluginRailSubtitle, pluginRailTitle, showsProviderPanel, type CollectorScope, type PluginRailKey } from './plugins-rail'
 import type { PluginBatchItem } from '../../../ui-shared/plugins-batch-items'
 import type { PluginBatchModel } from '../../../ui-shared/plugins-batch-runner'
 import { PluginBatchProgress, PluginBatchToolbar } from '../../../ui-shared/plugins-batch-view'
@@ -23,7 +23,7 @@ import { PluginCatalogStatus } from '../../../ui-shared/plugins-catalog-status'
 import { ScriptCatalogStatus } from '../../../ui-shared/plugins-script-catalog'
 import { ScriptOperationCard } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import type { ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
+import type { PluginCategoryFilter, ProviderCounts, ProviderFilterState, UnifiedPluginRow } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { TaskPluginsSection } from '../../../ui-shared/task-plugins-section'
 import type { PluginsTaskData } from './plugins-scheduled-pane'
@@ -69,6 +69,7 @@ export function PluginsGalleryPane({
   deferredKeyword,
   deferredSearch,
   sortBy,
+  category,
   viewMode,
   selecting,
   selected,
@@ -128,6 +129,7 @@ export function PluginsGalleryPane({
   onCollectorSourceChange,
   onSearch,
   onSort,
+  onCategory,
   onViewMode,
   onToggleSelectMode,
   onChangeSelection,
@@ -173,6 +175,7 @@ export function PluginsGalleryPane({
   deferredKeyword: string
   deferredSearch: string
   sortBy: PluginSortKey
+  category: PluginCategoryFilter
   viewMode: PluginViewMode
   selecting: boolean
   selected: Set<string>
@@ -232,6 +235,7 @@ export function PluginsGalleryPane({
   onCollectorSourceChange: (next: PluginSourceBucket) => void
   onSearch: (value: string) => void
   onSort: (value: PluginSortKey) => void
+  onCategory: (value: PluginCategoryFilter) => void
   onViewMode: (value: PluginViewMode) => void
   onToggleSelectMode: () => void
   onChangeSelection: (keys: string[], checked: boolean) => void
@@ -271,8 +275,7 @@ export function PluginsGalleryPane({
   const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
   const includeClientInOverview = remoteMode && overviewDevice !== 'server'
 
-  const showProvidersSection = isProvidersRail || isErrorRail
-    || (isOverviewRail && includeServerInOverview && (overviewType === 'all' || overviewType === 'providers'))
+  const showProvidersSection = showsProviderPanel(rail, overviewType, includeServerInOverview)
   const showTasksSection = isScheduledRail
     || (isOverviewRail && includeServerInOverview && (overviewType === 'all' || overviewType === 'scheduled'))
   const showCollectorsSection = isCollectorRail || isErrorRail
@@ -414,6 +417,8 @@ export function PluginsGalleryPane({
           subtitle={pluginRailSubtitle(rail, remoteMode, remoteServerName, collectorScope)}
           search={search}
           sort={sortBy}
+          category={category}
+          showCategoryFilter={showProvidersSection}
           viewMode={viewMode}
           selecting={selecting}
           locked={locked}
@@ -425,6 +430,7 @@ export function PluginsGalleryPane({
           updateDisabled={locked || active || scripts?.operation.active === true}
           onSearch={onSearch}
           onSort={onSort}
+          onCategory={onCategory}
           onViewMode={onViewMode}
           onSelect={onToggleSelectMode}
           onUpdateAll={onUpdateAll}
