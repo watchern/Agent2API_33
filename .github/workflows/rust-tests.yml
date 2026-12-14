@@ -52,18 +52,7 @@ jobs:
           workspaces: desktop-tauri/src-tauri -> ../../target
           cache-on-failure: true
       - name: 单元测试
-        run: |
-          set -o pipefail
-          node scripts/cargo-test.mjs 2>&1 | tee /tmp/cargo-test-output.log
-          status=$?
-          if [ $status -ne 0 ]; then
-            echo '### 单元测试失败输出' >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            tail -n 150 /tmp/cargo-test-output.log >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit $status
-        shell: bash
+        run: node scripts/cargo-test.mjs
       - name: 检查服务端可执行入口编译
         # 只在最快的 ubuntu-latest 上顺带检查 bin 入口（总时长仍短于 Windows 单元测试），
         # 避免拖慢作为整体瓶颈的 Windows / macOS 任务
