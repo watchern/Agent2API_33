@@ -21,7 +21,7 @@ import { subscribePluginDiagnostics, takePluginDiagnostics } from '../../../ui-s
 import { getPluginStartup, subscribePluginStartup } from '../../../ui-shared/plugin-startup'
 import { openExternal } from './update-shared'
 import type { PluginSortKey } from './plugins-toolbar'
-import { normalizePluginRailKey, PluginCategoryRail, showsProviderPanel, type CollectorScope, type PluginRailKey } from './plugins-rail'
+import { normalizePluginRailKey, PluginCategoryRail, type CollectorScope, type PluginRailKey } from './plugins-rail'
 import {
   applicablePluginItems,
   collectorBatchItems,
@@ -33,7 +33,7 @@ import { usePluginBatch } from '../../../ui-shared/plugins-batch-runner'
 import { usePluginStream } from '../../../ui-shared/plugins-stream-footer'
 import { scriptOperationMatches } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import { filterAndSortRows, type PluginCategoryFilter, type ProviderFilterState } from './plugins-rows'
+import { filterAndSortRows, type ProviderFilterState } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { usePluginsTaskData } from './plugins-scheduled-pane'
 import { usePluginsCollectorData } from './plugins-collectors-pane'
@@ -53,7 +53,6 @@ const DEFAULT_PROVIDER_FILTERS: ProviderFilterState = {
   magpieTier: 'all',
   onlyTrusted: false,
   installStatus: 'all',
-  pluginCategory: 'all',
 }
 
 type ConditionalPluginsResponse =
@@ -247,16 +246,17 @@ function PluginsPage(): React.ReactElement {
     try { await request } finally { if (storeLoadingPromise.current === request) storeLoadingPromise.current = null }
   }, [])
 
-  const load = React.useCallback(async (options?: { force?: boolean }): Promise<void> => {
+  const load = React.useCallback(async (options?: { force?: boolean; refresh?: boolean }): Promise<void> => {
     if (loading.current) {
-      if (!options?.force) return loading.current
+      if (!options?.force && !options?.refresh) return loading.current
       await loading.current.catch(() => undefined)
     }
     const request = (async () => {
       try {
+        const refreshParam = options?.refresh ? '&refresh=1' : ''
         const path = !options?.force && lastRevision.current
-          ? `/api/plugins?scope=installed&icons=url&rev=${encodeURIComponent(lastRevision.current)}`
-          : '/api/plugins?scope=installed&icons=url'
+          ? `/api/plugins?scope=installed&icons=url${refreshParam}&rev=${encodeURIComponent(lastRevision.current)}`
+          : `/api/plugins?scope=installed&icons=url${refreshParam}`
         const response = await api<ConditionalPluginsResponse>('GET', path)
         if (!mounted.current) return
         if ('unchanged' in response && response.unchanged === true) {
@@ -319,7 +319,7 @@ function PluginsPage(): React.ReactElement {
 
   const pageLoad = React.useCallback(async () => {
     await Promise.all([
-      load(),
+      load({ refresh: true }),
       storeLoadedRef.current || railRef.current === 'providers' ? loadStore() : Promise.resolve(),
       taskData.load(),
       collectorData.load(),
@@ -329,9 +329,19 @@ function PluginsPage(): React.ReactElement {
 
   React.useEffect(() => {
     mounted.current = true
-    void load()
+    void load({ refresh: true })
     return () => { mounted.current = false }
   }, [load])
+
+  const installedMarketCheckedAt = installedPayload?.scripts?.catalog?.marketCheckedAt ?? 0
+  const lastSyncedMarketAtRef = React.useRef<number>(installedMarketCheckedAt)
+  React.useEffect(() => {
+    if (installedMarketCheckedAt <= 0 || installedMarketCheckedAt === lastSyncedMarketAtRef.current) return
+    lastSyncedMarketAtRef.current = installedMarketCheckedAt
+    if (storeLoadedRef.current || railRef.current === 'providers') {
+      void loadStore()
+    }
+  }, [installedMarketCheckedAt, loadStore])
 
   React.useEffect(() => {
     if (gatewayBaseRef.current === gatewayBase) return
@@ -588,12 +598,9 @@ function PluginsPage(): React.ReactElement {
   }, [payload, mergedRailCounts.updatable])
 
   const deferredKeyword = deferredSearch.trim().toLocaleLowerCase()
-  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
-  // 与 gallery pane 共用同一条「面板可见」判定（含设备筛选维度）
-  const categoryFilterEnabled = showsProviderPanel(rail, overviewType, includeServerInOverview)
   const filteredRows = React.useMemo(
-    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled),
-    [allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled],
+    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy),
+    [allRows, rail, providerFilters, deferredKeyword, sortBy],
   )
   const streamResetKey = React.useMemo(
     () => JSON.stringify([rail, overviewType, providerFilters, deferredKeyword, sortBy]),
@@ -643,6 +650,7 @@ function PluginsPage(): React.ReactElement {
     ? collectorStatus
     : rail === 'updatable' ? 'updatable' : 'installed'
 
+  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
   const includeClientInOverview = remoteMode && overviewDevice !== 'server'
 
   const taskBatchList = React.useMemo(
@@ -1031,7 +1039,6 @@ function PluginsPage(): React.ReactElement {
         deferredKeyword={deferredKeyword}
         deferredSearch={deferredSearch}
         sortBy={sortBy}
-        category={providerFilters.pluginCategory}
         viewMode={viewMode}
         selecting={selecting}
         selected={selected}
@@ -1102,7 +1109,6 @@ function PluginsPage(): React.ReactElement {
         onCollectorSourceChange={setCollectorSource}
         onSearch={setSearch}
         onSort={setSortBy}
-        onCategory={next => updateProviderFilters({ pluginCategory: next })}
         onViewMode={setViewMode}
         onToggleSelectMode={handleToggleSelectMode}
         onChangeSelection={changeSelection}
