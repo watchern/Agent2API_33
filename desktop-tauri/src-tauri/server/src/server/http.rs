@@ -1225,6 +1225,7 @@ pub fn gateway_router(state: ServerState) -> Router {
 
     let open = Router::new()
         .route("/v1/models", get(api::chat::list_models))
+        .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
         .route("/v1beta/models", get(api::gemini::list_models))
         .route("/v1/images/files/{id}", get(api::images::download))
         // Ollama 兼容探针与模型元数据接口（免鉴权只读，带 Key 时按 KeyScope 过滤，与 /v1/models 同口径）
@@ -1271,6 +1272,7 @@ pub fn gateway_router(state: ServerState) -> Router {
             get(api::responses_ws::responses_ws).post(api::protocol::responses_endpoint),
         )
         .route("/v1/messages", post(api::protocol::messages_endpoint))
+        .route("/claude-desktop/v1/messages", post(api::protocol::claude_desktop_messages_endpoint))
         // GET /v1beta/models/{*spec} 与 POST /v1beta/models/{*spec} 共享同一通配路径，
         // 必须登记在同一个 Router 的同一条 route 上避免 matchit 合并冲突；
         // GET 在 require_api_key 中免拦截，由 get_model 自行做可选 KeyScope 鉴权。
@@ -1283,6 +1285,11 @@ pub fn gateway_router(state: ServerState) -> Router {
         // 按 axum 的扩展覆盖规则（内层后写胜出）生效；对话入口保持不设上限。
         .route(
             "/v1/messages/count_tokens",
+            post(api::chat::count_tokens)
+                .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
+        )
+        .route(
+            "/claude-desktop/v1/messages/count_tokens",
             post(api::chat::count_tokens)
                 .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
         )
@@ -1416,7 +1423,11 @@ async fn cors(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().as_str().to_string();
     // 详细模式下记录每个入站请求（对应 Node 版 `if (opts.verbose && !path.startsWith('/v1/'))`）
-    if logging::is_verbose() && !path.starts_with("/v1/") && !path.starts_with("/v1beta/") {
+    if logging::is_verbose()
+        && !path.starts_with("/v1/")
+        && !path.starts_with("/v1beta/")
+        && !path.starts_with("/claude-desktop/v1/")
+    {
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
         let line = format!("← {method} {path}{query}");
         if is_self_observability_path(&path) {
@@ -1567,6 +1578,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     }
     let path = request.uri().path().to_string();
     if path.starts_with("/v1/")
+        || path.starts_with("/claude-desktop/v1/")
         || path == "/api/chat"
         || path == "/openai/v1/chat/completions"
     {
@@ -1575,7 +1587,10 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
         // `response.create` 对话由 `responses_ws` 逐轮执行 `authenticate_call`。
         let is_responses_ws_handshake =
             path == "/v1/responses" && *request.method() == Method::GET;
-        let access = if path == "/v1/messages/count_tokens" || is_responses_ws_handshake {
+        let access = if path == "/v1/messages/count_tokens"
+            || path == "/claude-desktop/v1/messages/count_tokens"
+            || is_responses_ws_handshake
+        {
             api::model_access::authenticate(request.headers(), "")
         } else {
             api::model_access::authenticate_call(request.headers(), "")
@@ -2345,7 +2360,7 @@ mod body_limit_tests {
         );
     }
 
-    /// `/mcp/vision` 不进容量准入的路径表：它内部用 HTTP 回调本机的
+    /// `/mcp/vision` 不进容量准入的路径表：它在进程内调用
     /// `/v1/chat/completions` 做视觉分析，那一跳已经过容量准入（占并发票、按请求体
     /// 记内存预算）。外层再占一张，一次视觉分析就要两张并发票 —— `对话并发` 设为 1
     /// 时它会等到排队超时。外层只挂请求体上限（见 `tool_routes`）。

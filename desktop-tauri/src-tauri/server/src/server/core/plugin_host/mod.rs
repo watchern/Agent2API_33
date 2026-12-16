@@ -110,6 +110,63 @@ pub fn host_target() -> String {
     rpc::target_triple()
 }
 
+/// 已加载 WASM 插件在 wasm.json 中静态声明的关键词替换规则。
+#[derive(Clone, Debug)]
+pub struct DeclaredPluginSanitizeRules {
+    pub provider_id: String,
+    pub rules: Vec<crate::server::core::sanitize::SanitizeRule>,
+    pub compiled: std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+}
+
+/// 列出所有已就绪且声明了 sanitize_rules 的提供商插件（按 provider_id 排序）。
+pub fn declared_sanitize_rules() -> Vec<DeclaredPluginSanitizeRules> {
+    let mut items = Vec::new();
+    for provider in installed_ids() {
+        if !serves_provider(&provider) {
+            continue;
+        }
+        let Some(host) = runtime::host_for_provider(&provider).filter(|host| host.ready()) else {
+            continue;
+        };
+        let Some(options) = host.options.wasm.as_ref() else {
+            continue;
+        };
+        let Some(compiled) = options.sanitize_ruleset.as_ref() else {
+            continue;
+        };
+        if options.manifest.sanitize_rules.is_empty() {
+            continue;
+        }
+        items.push(DeclaredPluginSanitizeRules {
+            provider_id: provider,
+            rules: options.manifest.sanitize_rules.clone(),
+            compiled: compiled.clone(),
+        });
+    }
+    items.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+    items
+}
+
+/// 读取单个提供商插件声明的关键词替换规则与预编译规则集。
+pub fn declared_sanitize_rules_for(
+    provider_id: &str,
+) -> Option<(
+    Vec<crate::server::core::sanitize::SanitizeRule>,
+    std::sync::Arc<crate::server::core::sanitize::RuleSet>,
+)> {
+    let normalized = provider_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() || !serves_provider(&normalized) {
+        return None;
+    }
+    let host = runtime::host_for_provider(&normalized).filter(|host| host.ready())?;
+    let options = host.options.wasm.as_ref()?;
+    let compiled = options.sanitize_ruleset.as_ref()?;
+    if options.manifest.sanitize_rules.is_empty() {
+        return None;
+    }
+    Some((options.manifest.sanitize_rules.clone(), compiled.clone()))
+}
+
 /// 某个 provider 的**展示名**（按已安装包的清单查，不看它是否在跑）。
 ///
 /// ── 为什么不走 `lookup(id).label()` ─────────────────────────
@@ -373,6 +430,8 @@ pub struct Host {
     retry_after: StdMutex<Option<std::time::Instant>>,
     /// 连续崩溃次数。
     crashes: StdMutex<u32>,
+    /// 短时间窗口内的累计崩溃记录（即使中途短暂 `init` 成功也不清空，防止震荡重启）。
+    crash_history: StdMutex<lifecycle::CrashHistory>,
     /// 是否已停用（崩溃太多次）。
     disabled: AtomicBool,
     /// 主动关闭后该 Host 不得复活；重新启用由管理层创建新 Host。
@@ -465,6 +524,7 @@ impl Host {
             ready: AtomicBool::new(false),
             retry_after: StdMutex::new(None),
             crashes: StdMutex::new(0),
+            crash_history: StdMutex::new(lifecycle::CrashHistory::default()),
             disabled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             running: AtomicBool::new(false),
@@ -490,13 +550,19 @@ impl Host {
             .lock()
             .map(|list| list.iter().map(|p| p.id.0.clone()).collect())
             .unwrap_or_default();
+        let consecutive_crashes = self.crashes.lock().map(|c| *c).unwrap_or(0);
+        let recent_crashes = self
+            .crash_history
+            .lock()
+            .map(|mut history| history.recent_count(std::time::Instant::now()))
+            .unwrap_or(0);
         HostStatus {
             // 这里用 try_lock 之外的方式判断「在跑」：`inner` 是 tokio Mutex，
             // 同步上下文不能 await。改用一个原子标志 —— 见 `running` 字段。
             running: self.running.load(Ordering::Acquire),
             ready: self.ready(),
             providers,
-            crashes: self.crashes.lock().map(|c| *c).unwrap_or(0),
+            crashes: consecutive_crashes.max(recent_crashes),
             disabled: self.disabled.load(Ordering::Acquire),
             last_error: if self.options.startup.as_ref().is_some_and(startup::Attempt::pending) { None }
                 else { self.last_error.lock().ok().and_then(|e| e.clone()) },
