@@ -1,6 +1,8 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
+import { confirmDialog } from '@ui'
 import type { PluginNotes } from './plugins-notes'
 import type { PluginSettingsPaneId } from './plugins-settings'
 import { api, bridge, errorMessage, pluginName, toast } from './plugins-shared'
@@ -21,7 +23,7 @@ import { subscribePluginDiagnostics, takePluginDiagnostics } from '../../../ui-s
 import { getPluginStartup, subscribePluginStartup } from '../../../ui-shared/plugin-startup'
 import { openExternal } from './update-shared'
 import type { PluginSortKey } from './plugins-toolbar'
-import { normalizePluginRailKey, PluginCategoryRail, showsProviderPanel, type CollectorScope, type PluginRailKey } from './plugins-rail'
+import { normalizePluginRailKey, PluginCategoryRail, type CollectorScope, type PluginRailKey } from './plugins-rail'
 import {
   applicablePluginItems,
   collectorBatchItems,
@@ -33,7 +35,7 @@ import { usePluginBatch } from '../../../ui-shared/plugins-batch-runner'
 import { usePluginStream } from '../../../ui-shared/plugins-stream-footer'
 import { scriptOperationMatches } from '../../../ui-shared/plugins-script-progress'
 import { summarizeNetworkError } from '../../../ui-shared/updates'
-import { filterAndSortRows, type PluginCategoryFilter, type ProviderFilterState } from './plugins-rows'
+import { filterAndSortRows, type ProviderFilterState } from './plugins-rows'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import { usePluginsTaskData } from './plugins-scheduled-pane'
 import { usePluginsCollectorData } from './plugins-collectors-pane'
@@ -53,7 +55,6 @@ const DEFAULT_PROVIDER_FILTERS: ProviderFilterState = {
   magpieTier: 'all',
   onlyTrusted: false,
   installStatus: 'all',
-  pluginCategory: 'all',
 }
 
 type ConditionalPluginsResponse =
@@ -357,13 +358,12 @@ function PluginsPage(): React.ReactElement {
   }, [gatewayBase, load])
 
   React.useEffect(() => {
-    const needsStore = rail === 'providers'
-      || missingOpen
-      || Boolean(installedPayload?.hiddenAccounts?.providers?.length)
+    // 仅在切换到插件商店或打开缺失插件弹窗时按需拉取完整商店目录，避免「已安装」首屏多下载 ~159 KB。
+    const needsStore = rail === 'providers' || missingOpen
     if (needsStore && !storeLoaded) {
       void loadStore()
     }
-  }, [rail, missingOpen, installedPayload?.hiddenAccounts?.providers?.length, storeLoaded, loadStore])
+  }, [rail, missingOpen, storeLoaded, loadStore])
 
   React.useEffect(() => {
     currentLoad = pageLoad
@@ -599,12 +599,9 @@ function PluginsPage(): React.ReactElement {
   }, [payload, mergedRailCounts.updatable])
 
   const deferredKeyword = deferredSearch.trim().toLocaleLowerCase()
-  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
-  // 与 gallery pane 共用同一条「面板可见」判定（含设备筛选维度）
-  const categoryFilterEnabled = showsProviderPanel(rail, overviewType, includeServerInOverview)
   const filteredRows = React.useMemo(
-    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled),
-    [allRows, rail, providerFilters, deferredKeyword, sortBy, categoryFilterEnabled],
+    () => filterAndSortRows(allRows, rail, providerFilters, deferredKeyword, sortBy),
+    [allRows, rail, providerFilters, deferredKeyword, sortBy],
   )
   const streamResetKey = React.useMemo(
     () => JSON.stringify([rail, overviewType, providerFilters, deferredKeyword, sortBy]),
@@ -654,6 +651,7 @@ function PluginsPage(): React.ReactElement {
     ? collectorStatus
     : rail === 'updatable' ? 'updatable' : 'installed'
 
+  const includeServerInOverview = !remoteMode || overviewDevice !== 'client'
   const includeClientInOverview = remoteMode && overviewDevice !== 'server'
 
   const taskBatchList = React.useMemo(
@@ -927,6 +925,32 @@ function PluginsPage(): React.ReactElement {
   }, [])
   const handleUpdateAll = React.useCallback(() => confirmBatch('update', pendingUpdatesRef.current), [confirmBatch])
   const handleOpenMissing = React.useCallback(() => setMissingOpen(true), [])
+  const handleRemoveMissingAccounts = React.useCallback(() => {
+    void (async () => {
+      if (!missingAccounts) return
+      const confirmed = await confirmDialog(
+        t('将永久移除缺失插件对应的 {accounts} 个不可用账号，不会安装缺失插件。移除后无法恢复，如需继续使用请重新添加账号。', { accounts: missingAccounts }),
+        { title: t('移除不可用账号'), confirmText: t('移除账号'), destructive: true },
+      )
+      if (!confirmed) return
+      await run('remove-missing-accounts', async () => {
+        const result = await api<{ removed?: unknown[]; failed?: Array<{ error?: string }> }>('POST', '/api/accounts/missing-plugin/remove', {})
+        const removed = Array.isArray(result?.removed) ? result.removed.length : 0
+        const failed = Array.isArray(result?.failed) ? result.failed.length : 0
+        await Promise.all([
+          forceLoad(),
+          Promise.resolve(bridge().wbApp?.refresh?.()).catch(() => undefined),
+        ])
+        if (failed > 0 && removed === 0) {
+          toast(t('移除失败：{message}', { message: result?.failed?.[0]?.error || t('部分受保护账号无法移除') }), 'err')
+        } else if (failed > 0) {
+          toast(t('已移除 {removed} 个不可用账号，另有 {failed} 个账号未能移除', { removed, failed }), 'ok')
+        } else if (removed > 0) {
+          toast(t('已移除 {count} 个不可用账号', { count: removed }), 'ok')
+        }
+      })
+    })()
+  }, [missingAccounts, run, forceLoad])
   const handleRefreshStore = React.useCallback(() => { void refreshStore() }, [refreshStore])
   const handleCheck = React.useCallback(() => { void check() }, [check])
   const handleOpenSettings = React.useCallback(() => {
@@ -1042,7 +1066,6 @@ function PluginsPage(): React.ReactElement {
         deferredKeyword={deferredKeyword}
         deferredSearch={deferredSearch}
         sortBy={sortBy}
-        category={providerFilters.pluginCategory}
         viewMode={viewMode}
         selecting={selecting}
         selected={selected}
@@ -1113,7 +1136,6 @@ function PluginsPage(): React.ReactElement {
         onCollectorSourceChange={setCollectorSource}
         onSearch={setSearch}
         onSort={setSortBy}
-        onCategory={next => updateProviderFilters({ pluginCategory: next })}
         onViewMode={setViewMode}
         onToggleSelectMode={handleToggleSelectMode}
         onChangeSelection={changeSelection}
@@ -1124,6 +1146,8 @@ function PluginsPage(): React.ReactElement {
         onTaskCreate={handleTaskCreate}
         onOpenInstall={handleOpenInstall}
         onOpenMissing={handleOpenMissing}
+        onRemoveMissingAccounts={handleRemoveMissingAccounts}
+        removingMissingAccounts={busy === 'remove-missing-accounts'}
         onRefreshStore={handleRefreshStore}
         onForceLoad={forceLoad}
         onCheck={handleCheck}
@@ -1216,7 +1240,11 @@ function mount(): void {
   if (!section) return
   mounted = true
   section.replaceChildren()
-  createRoot(section).render(<PluginsPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='PluginsPage'>
+      <PluginsPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('plugins', PAGE_SELECTOR, mount)
