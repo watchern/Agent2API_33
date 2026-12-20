@@ -38,6 +38,7 @@ function makeStoreRow(overrides: Partial<{
     publishedAt,
     publishedAtMs: parsePluginPublishedAtMs(publishedAt),
     searchText: id,
+    category: 'agent',
   }
 }
 
