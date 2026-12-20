@@ -12,10 +12,9 @@ import { TableFooter, useClientPaging } from './table-shell'
 import { CapabilityDialog } from './model-capability-dialog'
 import { ModelPricingDialog, type ModelPricingContext } from './model-pricing-dialog'
 import { ProviderPricingDialog, type ProviderPricingContext } from './provider-pricing-dialog'
-import {
-  loadPricingSettings, updateCachedDisplay, usePricingDisplay,
-  type ModelPricingSettings,
-} from './model-pricing'
+import { costModeOf, effectiveCreditRateOf, loadPricingSettings, updateCachedDisplay, usePricingDisplay,
+  type ModelPricingSettings, } from './model-pricing'
+import { loadPersistedFingerprints } from './model-fingerprint-store'
 import { ModelTestDialog, type ModelTestTarget } from './model-test-dialog'
 import { ModelBatchDialog } from './models-batch-dialog'
 import { ModelsBatchTestDialog, type BatchTestMode } from './models-batch-test-dialog'
@@ -54,14 +53,8 @@ function writeRailCollapsed(next: boolean): void {
   try { localStorage.setItem(RAIL_COLLAPSED_KEY, next ? '1' : '0') } catch { /* ignore */ }
 }
 
-function rateOf(credits: unknown): number | null {
-  const match = /x\s*([\d.]+)/i.exec(String(credits || ''))
-  if (!match) return null
-  const value = Number(match[1])
-  return Number.isFinite(value) ? value : null
-}
-
 function inputPriceUsdOf(model: ManageModel, fxRate: number): number | null {
+  if (costModeOf(model.pricing) === 'credit') return null
   const eff = model.pricing?.effective
   if (!model.pricing?.priced || !eff || typeof eff.input !== 'number' || !Number.isFinite(eff.input)) return null
   const cur = eff.currency || model.pricing?.currency || 'usd'
@@ -209,6 +202,10 @@ function ModelsPage() {
     }
   }, [state.data?.pricingSettings, state.manageSettled])
 
+  React.useEffect(() => {
+    void loadPersistedFingerprints()
+  }, [])
+
   async function reloadPricingAndManage(): Promise<void> {
     const modelsPanel = (window as unknown as {
       wbModelsPanel?: {
@@ -218,6 +215,7 @@ function ModelsPage() {
     }).wbModelsPanel
     const [latest] = await Promise.all([
       loadPricingSettings().catch(() => null),
+      loadPersistedFingerprints(true).catch(() => undefined),
       modelsPanel?.refreshAll?.() ?? modelsPanel?.load?.({ force: true }) ?? Promise.resolve(),
     ])
     if (latest) setPricingSettings(latest)
@@ -391,8 +389,8 @@ function ModelsPage() {
       const byEnabled = Number(!rowEnabled(a)) - Number(!rowEnabled(b))
       if (byEnabled !== 0 || sort === 'default') return byEnabled
       if (sort === 'rate-asc' || sort === 'rate-desc') {
-        const left = rateOf(a.credits)
-        const right = rateOf(b.credits)
+        const left = effectiveCreditRateOf(a.pricing, a.credits).rate
+        const right = effectiveCreditRateOf(b.pricing, b.credits).rate
         if (left === null || right === null) return left === right ? 0 : (left === null ? 1 : -1)
         return sort === 'rate-asc' ? left - right : right - left
       }
@@ -723,6 +721,7 @@ function ModelsPage() {
                 <colgroup>
                   <col className='c-check' data-col='check' />
                   <col className='c-model' data-col='model' />
+                  <col className='c-fingerprint' data-col='fingerprint' />
                   <col className='c-rate' data-col='rate' />
                   <col className='c-pricing' data-col='pricing' />
                   <col className='c-visibility' data-col='visibility' />
@@ -734,6 +733,7 @@ function ModelsPage() {
                 <TableHeader><TableRow>
                   <TableHead data-col='check'>{allPickNode}</TableHead>
                   <TableHead data-col='model'>{t('上游模型')}</TableHead>
+                  <TableHead data-col='fingerprint' title={t('模型行为指纹探测结论，结果持久化保存在本地，点击单元格可查看详情或重新探测')}>{t('行为指纹')}</TableHead>
                   <TableHead data-col='rate'
                     sortDirection={sort === 'rate-asc' ? 'asc' : sort === 'rate-desc' ? 'desc' : false}
                     sortLabel={sort === 'rate-asc'

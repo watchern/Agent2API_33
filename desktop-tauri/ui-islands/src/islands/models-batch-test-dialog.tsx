@@ -30,7 +30,7 @@ import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memory'
 import type { ManageModel } from './models-custom-source'
 import { gatewayBase } from './assistant-state'
-import { errorMessage, rowKeyOf, toast } from './models-panel-state'
+import { accept, bindingsOf, errorMessage, rowKeyOf, toast, writeBinding } from './models-panel-state'
 import {
   DEFAULT_FINGERPRINT_PROBE_ROUNDS,
   DEFAULT_PROMPT,
@@ -46,6 +46,7 @@ import {
   finishConnectivityTest,
 } from './model-test-store'
 import {
+  setFingerprintBankBuiltAt,
   setLastFingerprint,
   type FingerprintAnalysis,
   type FingerprintBankStatus,
@@ -58,6 +59,7 @@ import {
   batchTestReasoningFor,
   computeConnStats,
   computeFpStats,
+  failedDisableTargets,
   isNonChatModel,
   resetAbortedConnMap,
   resetAbortedFpMap,
@@ -135,6 +137,7 @@ export function ModelsBatchTestDialog({
   const [skipNonChat, setSkipNonChat] = React.useState(true)
 
   const [running, setRunning] = React.useState(false)
+  const [disabling, setDisabling] = React.useState(false)
   const [connMap, setConnMap] = React.useState<Record<string, ConnItemState>>({})
   const [fpMap, setFpMap] = React.useState<Record<string, FpItemState>>({})
   const [expandedKey, setExpandedKey] = React.useState<string | null>(null)
@@ -156,11 +159,15 @@ export function ModelsBatchTestDialog({
         const res = await api.getFingerprintStatus()
         if (!alive || !res?.status) return
         setBankStatus(res.status)
+        setFingerprintBankBuiltAt(res.status.built_at)
         if (!res.status.ready && api.refreshFingerprintBank) {
           setBankBusy(true)
           try {
             const refreshed = await api.refreshFingerprintBank()
-            if (alive && refreshed?.status) setBankStatus(refreshed.status)
+            if (alive && refreshed?.status) {
+              setBankStatus(refreshed.status)
+              setFingerprintBankBuiltAt(refreshed.status.built_at)
+            }
           } finally {
             if (alive) setBankBusy(false)
           }
@@ -436,7 +443,10 @@ export function ModelsBatchTestDialog({
             reference_model: null,
           })
           if (isStale()) break
-          if (analyzeRes?.status) setBankStatus(analyzeRes.status)
+          if (analyzeRes?.status) {
+            setBankStatus(analyzeRes.status)
+            setFingerprintBankBuiltAt(analyzeRes.status.built_at)
+          }
           const analysis = analyzeRes?.analysis
           if (!analysis) throw new Error(t('本地指纹分析返回为空'))
 
@@ -465,6 +475,8 @@ export function ModelsBatchTestDialog({
             topModel,
             probability: analysis.probability,
             summary: analysis.summary,
+            referenceModel: analysis.reference_model ?? null,
+            bankBuiltAt: analysis.bank_built_at || bankStatus?.built_at || '',
           })
         } catch (error) {
           if (isStale()) break
@@ -473,12 +485,6 @@ export function ModelsBatchTestDialog({
             ...prev,
             [key]: { status: 'fail', verdict: 'error', summary: msg },
           }))
-          setLastFingerprint(provider, model.id, {
-            verdict: 'error',
-            topModel: '',
-            probability: null,
-            summary: msg,
-          })
         }
       }
     }
@@ -496,6 +502,38 @@ export function ModelsBatchTestDialog({
   const progressPct = isConn ? connStats.pct : fpStats.pct
   const finishedCount = isConn ? connStats.finished : fpStats.finished
   const failCount = isConn ? connStats.fail : fpStats.fail
+  const disableableFailed = React.useMemo(
+    () => failedDisableTargets(models, mode, connMap, fpMap),
+    [models, mode, connMap, fpMap],
+  )
+
+  async function disableFailedModels(): Promise<void> {
+    if (running || disabling || !disableableFailed.length) return
+    setDisabling(true)
+    let ok = 0
+    let failed = 0
+    let firstError = ''
+    for (const model of disableableFailed) {
+      const provider = model.provider || ''
+      try {
+        for (const binding of bindingsOf(model)) {
+          accept(await writeBinding(provider, binding.alias, model.id, { enabled: false }))
+        }
+        ok += 1
+      } catch (error) {
+        failed += 1
+        if (!firstError) firstError = errorMessage(error)
+      }
+    }
+    setDisabling(false)
+    if (failed === 0) {
+      toast(t('✅ 已禁用 {n} 个失败模型', { n: ok }))
+    } else {
+      toast(t('禁用失败模型完成：成功 {ok} 个，失败 {failed} 个（{error}）', {
+        ok, failed, error: firstError,
+      }), 'err')
+    }
+  }
 
   const fpRoundOptions = [
     { value: '1', label: t('1 轮探针（快速）') },
@@ -513,6 +551,7 @@ export function ModelsBatchTestDialog({
   const concurrencyLabel = concurrencyOptions.find(item => item.value === concurrency)?.label || t('{n} 并发', { n: concurrency })
 
   function handleClose(): void {
+    if (disabling) return
     abortAll(true)
     onClose()
   }
@@ -699,10 +738,21 @@ export function ModelsBatchTestDialog({
             </Button>
           ) : (
             <>
+              {disableableFailed.length > 0 ? (
+                <Button
+                  variant='destructive'
+                  size='sm'
+                  disabled={disabling}
+                  onClick={() => void disableFailedModels()}
+                >
+                  {disabling ? t('禁用中…') : t('禁用失败模型（{n}）', { n: disableableFailed.length })}
+                </Button>
+              ) : null}
               {failCount > 0 ? (
                 <Button
                   variant='outline'
                   size='sm'
+                  disabled={disabling}
                   onClick={() => {
                     const failed = models.filter(m => {
                       const key = rowKeyOf(m)
@@ -718,7 +768,7 @@ export function ModelsBatchTestDialog({
               <Button
                 variant='default'
                 size='sm'
-                disabled={!models.length || keysLoading || !selectedKey}
+                disabled={disabling || !models.length || keysLoading || !selectedKey}
                 onClick={() => {
                   if (isConn) void runConnectivity(models)
                   else void runFingerprint(models)
@@ -730,7 +780,7 @@ export function ModelsBatchTestDialog({
               </Button>
             </>
           )}
-          <Button variant='ghost' size='sm' onClick={handleClose}>
+          <Button variant='ghost' size='sm' disabled={disabling} onClick={handleClose}>
             {running ? t('关闭并中止') : t('关闭')}
           </Button>
         </DialogFooter>

@@ -4,6 +4,7 @@ import type { AccountRecord, AccountSorting, BatchAccountsPayload, BatchAccounts
 export type RouteOrderChange = { kind: 'provider' } | { kind: 'account'; provider: string }
 
 export type RouteProviderScope = 'all' | 'selected'
+export type RouteMemberAccountScope = 'all' | 'selected'
 export type RouteAccountOrderMode = 'followGroup' | 'manual'
 export type RoutePriority = 'sticky' | 'consumption'
 
@@ -18,7 +19,7 @@ export type RouteProfile = {
   sticky?: string
   priority?: string
 }
-export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[]; accountOrderMode?: RouteAccountOrderMode }
+export type RouteMember = { id: string; provider: string; model: string; included: boolean; accountScope?: RouteMemberAccountScope; accounts: string[]; excludedAccounts?: string[]; accountOrderMode?: RouteAccountOrderMode }
 export type RouteModelMatcher = { mode: 'exact' | 'prefix' | 'suffix' | 'contains'; pattern: string }
 export type RouteGroup = { id: string; name: string; model: string; description: string; ownedBy?: string; matchers?: RouteModelMatcher[]; strategy: string; sticky: string; priority?: string; members: RouteMember[] }
 export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; accountCount: number; enabled?: boolean;
@@ -191,15 +192,64 @@ export type StickyEntry = {
   keyPreview: string
   model: string
   source: string
+  candidateId?: string
+  memberId?: string | null
   accountId: string
   accountName: string
   provider: string
   providerLabel: string
+  apiKeyId?: string | null
+  apiKeyName?: string | null
   createdAt: number
   lastSeen: number
   expiresAt: number
   remainingMs: number
   hits: number
+}
+export type StickyCandidateState =
+  | 'usable'
+  | 'cooldown'
+  | 'limiter-deprioritized'
+  | 'limiter-blocked'
+  | 'disabled'
+  | 'no-credentials'
+  | 'model-unavailable'
+export type StickyCandidate = {
+  candidateId: string
+  accountId: string
+  memberId?: string | null
+  accountName: string
+  provider: string
+  providerLabel: string
+  targetModel: string
+  viaMapping: boolean
+  current: boolean
+  selectable: boolean
+  state: StickyCandidateState
+  reason: string
+}
+export type StickyCandidatesResponse = {
+  id: string
+  model: string
+  currentCandidateId: string
+  apiKeyId?: string | null
+  apiKeyName?: string | null
+  keyStatus: 'active' | 'default' | 'disabled' | 'missing'
+  groupName?: string | null
+  notice?: string | null
+  candidates: StickyCandidate[]
+}
+export type StickyRebindResult = {
+  success: boolean
+  id: string
+  model: string
+  candidateId: string
+  accountId: string
+  accountName: string
+  provider: string
+  providerLabel: string
+  targetModel: string
+  viaMapping: boolean
 }
 export type RoutingBridge = {
   getRoutingGroups(): Promise<RouteGroups>
@@ -216,6 +266,8 @@ export type RoutingBridge = {
   getRoutingTraceRequest(query: { id: string; ts?: number }): Promise<ReplayRow>
   getStatsRequestFilters(): Promise<{ models?: string[] }>
   getRoutingSticky(model?: string): Promise<{ entries: StickyEntry[]; now: number; sticky: string }>
+  getRoutingStickyCandidates(id: string): Promise<StickyCandidatesResponse>
+  rebindRoutingSticky(payload: { id: string; candidateId: string }): Promise<StickyRebindResult>
   clearRoutingSticky(payload: { id?: string; model?: string; all?: boolean }): Promise<{ cleared: number }>
   updateAccount(id: string, patch: Record<string, unknown>): Promise<unknown>
 }
