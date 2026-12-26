@@ -8,9 +8,11 @@ import { createRoot } from 'react-dom/client'
 import { t } from '../i18n'
 import {
   Badge, Button, Card, Checkbox, Empty, Label, ResponsiveSheet, SearchInput,
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table,
-  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn,
+  Table, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn, useMediaQuery,
 } from '@ui'
+import {
+  AccountsStatusLimitFilters, AccountsToolbarMeasureProbe, useAccountsToolbarCompact,
+} from './accounts-toolbar-filters'
 import { SearchableSelect } from '../../../ui-shared/searchable-select'
 import { TableFooter, useClientPaging } from './table-shell'
 import { useAccountsList } from './accounts-list-hook'
@@ -20,7 +22,7 @@ import { AccountsListBody } from './accounts-list-body'
 import { AccountsGroupOrder } from './accounts-group-order'
 import { shared, toast, type AccountRecord, type ColSettingsHandle } from './accounts-shared'
 import { isDesktopAccount, providerOf, supportsUsage } from './accounts-domain'
-import { ACCOUNT_COLUMNS, bindColumnGrips, columnWidths, tableLayoutStyle } from './accounts-columns'
+import { ACCOUNT_COLUMNS, bindColumnGrips, resolvedColumnWidths, syncTableLayout, tableLayoutStyle } from './accounts-columns'
 import { compareByDailyBurnDesc, dailyBurnRevision } from './accounts-daily-burn'
 import {
   allAccounts, accountUsageRevision, accountBalanceRevision, bump, clearFilter, dismissUsageBatch,
@@ -99,6 +101,7 @@ function syncHead(): void {
     grip.style.display = ''
     grip.classList.toggle('col-grip-end', index === ths.length - 1)
   })
+  syncTableLayout(tableEl)
 }
 
 /** 轻量刷新图标（工具栏桌面端紧凑图标按钮使用） */
@@ -127,6 +130,7 @@ function ToolbarRefreshIcon({ spinning }: { spinning: boolean }) {
 function AccountsPage() {
   const store = React.useSyncExternalStore(subscribe, getStore)
   const listRef = React.useRef<HTMLDivElement | null>(null)
+  const [tableContainerWidth, setTableContainerWidth] = React.useState(0)
   /** 登记列设置之后强制重画一次用的本地计数器（不依赖 store 订阅的时序，见下） */
   const [, forceTick] = React.useReducer((tick: number) => tick + 1, 0)
 
@@ -370,6 +374,25 @@ function AccountsPage() {
     bindColumnGrips(listRef.current, requestRender)
   }, [])
 
+  // 监听滚动容器宽度变化（切页显隐、侧栏折叠、窗口缩放），保证全部列定宽时表格始终铺满容器右缘
+  React.useLayoutEffect(() => {
+    const host = listRef.current
+    if (!host) return
+    const update = () => {
+      const next = Math.round(host.clientWidth || 0)
+      setTableContainerWidth(prev => (prev === next ? prev : next))
+      syncTableLayout(tableEl)
+    }
+    update()
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(update)
+      observer.observe(host)
+      return () => observer.disconnect()
+    }
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [])
+
   const visibleIds = pageRows.map(account => account.id)
   const filterIds = accountList.data?.matchedIds || shown.map(account => account.id)
   const filterIdSet = new Set(filterIds)
@@ -527,18 +550,34 @@ function AccountsPage() {
       detailFailed={accountList.detailErrorIds.has(account.id)} onRetryDetail={retrySingleDetail} />
   }
 
-  const statusFilterOptions = [
-    { value: 'all', label: t('状态：全部（{n}）', { n: counts.enabledAll ?? 0 }) },
-    { value: 'enabled', label: t('状态：启用（{n}）', { n: counts.enabled ?? 0 }) },
-    { value: 'disabled', label: t('状态：禁用（{n}）', { n: counts.disabled ?? 0 }) },
-  ]
-  const currentStatusLabel = statusFilterOptions.find(item => item.value === store.filter.enabled)?.label || statusFilterOptions[0].label
-  const limitFilterOptions = [
-    { value: 'all', label: t('限额：全部（{n}）', { n: counts.limitAll ?? 0 }) },
-    { value: 'normal', label: t('限额：正常（{n}）', { n: counts.normal ?? 0 }) },
-    { value: 'limited', label: t('限额：已限流（{n}）', { n: counts.limited ?? 0 }) },
-  ]
-  const currentLimitLabel = limitFilterOptions.find(item => item.value === store.filter.limit)?.label || limitFilterOptions[0].label
+  const toolbarRef = React.useRef<HTMLDivElement | null>(null)
+  const probeStatusRef = React.useRef<HTMLDivElement | null>(null)
+  const probeLimitRef = React.useRef<HTMLDivElement | null>(null)
+  const narrowToolbar = useMediaQuery('(max-width: 767px)')
+  const currentGroupLabel = groupFilterOptions.find(item => item.value === store.filter.group)?.label || t('全部分组')
+  const currentProviderLabel = providerOptions.find(item => item.value === store.filter.provider)?.label || t('全部提供商')
+  const toolbarMeasureKey = [
+    counts.enabledAll ?? 0,
+    counts.enabled ?? 0,
+    counts.disabled ?? 0,
+    counts.limitAll ?? 0,
+    counts.normal ?? 0,
+    counts.limited ?? 0,
+    currentGroupLabel,
+    currentProviderLabel,
+    store.filter.enabled,
+    store.listBusy ? 1 : 0,
+    startingAllUsage ? 1 : 0,
+    anyUsageInflight ? 1 : 0,
+  ].join('|')
+  const compactFilters = useAccountsToolbarCompact({
+    toolbarRef,
+    probeStatusRef,
+    probeLimitRef,
+    narrow: narrowToolbar,
+    hasCustomGroups,
+    measureKey: toolbarMeasureKey,
+  })
 
   return (
     <>
@@ -552,7 +591,7 @@ function AccountsPage() {
       ) : null}
       <Card render={<section />} className='panel account-table'>
         <DesktopLaunchRecovery />
-        <div className='toolbar acct-toolbar'>
+        <div ref={toolbarRef} className='toolbar acct-toolbar'>
           {/* 窄屏「筛选」入口：只在 ≤767px 显示（桌面由 CSS 隐藏）。
               按钮上的角标是当前生效的筛选条数 —— 筛选条件收进抽屉后，
               列表被收窄这件事必须仍然可见，否则用户会以为账号丢了。 */}
@@ -563,19 +602,19 @@ function AccountsPage() {
             {activeFilterCount > 0 ? <Badge variant='brand' shape='tag' className='acct-filter-badge'>{activeFilterCount}</Badge> : null}
           </Button>
 
-          {/* 筛选值受控，切换布局不会改变条件；桌面端控件自解释以保持笔记本小屏单行展示，
-              ≤767px 抽屉内仍保留字段标签便于纵向阅读。 */}
+          {/* 筛选值受控，切换布局不会改变条件；桌面端空间充足时平铺分段按钮、不足时同时收起为下拉框，
+              ≤767px 抽屉内仍保留字段标签和平铺分段按钮便于点按。 */}
           <ResponsiveSheet open={filterOpen} onOpenChange={setFilterOpen} title={t('筛选')}
             inlineClassName='contents' bodyClassName='acct-filter-body'
             actions={<Button variant='ghost' size='sm' disabled={activeFilterCount === 0} onClick={() => clearFilter()}>{t('清空')}</Button>}>
           {hasCustomGroups ? (
-            <div className='group' data-custom-group='1'>
+            <div className='group min-[768px]:shrink-0' data-custom-group='1'>
               <span className='label min-[768px]:hidden'>{t('分组')}</span>
               <SearchableSelect
                 value={store.filter.group}
                 options={groupFilterOptions}
                 onValueChange={setGroupFilter}
-                displayValue={groupFilterOptions.find(item => item.value === store.filter.group)?.label || t('全部分组')}
+                displayValue={currentGroupLabel}
                 searchPlaceholder={t('搜索分组…')}
                 emptyHint={t('没有匹配的分组')}
                 className='max-w-none min-w-0 w-full min-[768px]:max-w-[156px] min-[768px]:min-w-[104px] min-[768px]:w-auto'
@@ -584,13 +623,13 @@ function AccountsPage() {
             </div>
           ) : null}
 
-          <div className='group' data-provider-group='1'>
+          <div className='group min-[768px]:shrink-0' data-provider-group='1'>
             <span className='label min-[768px]:hidden'>{t('提供商')}</span>
             <SearchableSelect
               value={store.filter.provider}
               options={providerOptions}
               onValueChange={setProviderFilter}
-              displayValue={providerOptions.find(item => item.value === store.filter.provider)?.label || t('全部提供商')}
+              displayValue={currentProviderLabel}
               searchPlaceholder={t('搜索提供商…')}
               emptyHint={t('没有匹配的选项')}
               className='max-w-none min-w-0 w-full min-[768px]:max-w-[180px] min-[768px]:min-w-[132px] min-[768px]:w-auto'
@@ -609,43 +648,15 @@ function AccountsPage() {
             />
           </div>
 
-          <div className='group'>
-            <span className='label min-[768px]:hidden'>{t('状态')}</span>
-            <Select value={store.filter.enabled} onValueChange={value => value && setSegmentFilter('enabled', String(value))}>
-              <SelectTrigger className='w-full min-[768px]:w-auto min-[768px]:min-w-[116px]' aria-label={t('启用状态')}>
-                <SelectValue>{currentStatusLabel}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {statusFilterOptions.map(option => (
-                  <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className='group'>
-            <span className='label min-[768px]:hidden'>{t('限额')}</span>
-            <Select
-              value={store.filter.limit}
-              disabled={store.filter.enabled === 'disabled'}
-              onValueChange={value => value && setSegmentFilter('limit', String(value))}
-            >
-              <SelectTrigger className='w-full min-[768px]:w-auto min-[768px]:min-w-[116px]' aria-label={t('限额状态')}>
-                <SelectValue>{currentLimitLabel}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {limitFilterOptions.map(option => (
-                  <SelectItem
-                    key={option.value}
-                    value={option.value}
-                    disabled={option.value !== 'all' && store.filter.enabled === 'disabled'}
-                  >
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+          <AccountsStatusLimitFilters
+            compact={compactFilters}
+            narrow={narrowToolbar}
+            enabled={store.filter.enabled}
+            limit={store.filter.limit}
+            counts={counts}
+            onEnabledChange={value => setSegmentFilter('enabled', value)}
+            onLimitChange={value => setSegmentFilter('limit', value)}
+          />
           </ResponsiveSheet>
 
           <div className='actions'>
@@ -684,6 +695,12 @@ function AccountsPage() {
             />
           </div>
         </div>
+        <AccountsToolbarMeasureProbe
+          narrow={narrowToolbar}
+          counts={counts}
+          statusRef={probeStatusRef}
+          limitRef={probeLimitRef}
+        />
 
         <AccountWarmupBanner />
 
@@ -816,10 +833,10 @@ function AccountsPage() {
               <Table container={false} className='acct-table' ref={setTableElement}
                 aria-rowcount={(accountList.data?.displayTotal ?? shown.length) + 1}
                 aria-busy={loadingSignals.visible}
-                style={tableLayoutStyle(columns.map(column => column.key))}>
+                style={tableLayoutStyle(columns.map(column => column.key), tableContainerWidth) as React.CSSProperties}>
                 {/* 上面那条 min-width 是「弹性列压到只剩 FLEX_MIN_WIDTH、再窄就横滚」的那条线，
                     由列宽算出（不再由 CSS 写死，见 accounts-columns 的 tableLayoutStyle） */}
-                <ColGroup />
+                <ColGroup visibleKeys={columns.map(column => column.key)} containerWidth={tableContainerWidth} />
                 <TableHead namesHidden={store.namesHidden} allPicked={allPicked} somePicked={somePicked}
                   selectionLabel={paging.paged ? t('选择本页账号') : t('选择已加载账号')}
                   disabled={showColdSkeleton || !visibleIds.length} onToggleAll={next => setAllPicked(visibleIds, next)}
@@ -875,8 +892,8 @@ function setTableElement(el: HTMLTableElement | null): void {
 }
 
 /** 列宽骨架（colgroup）：列的字面量顺序，`data-col` 与表头、列设置、列宽层三处同名 */
-function ColGroup() {
-  const widths = columnWidths()
+function ColGroup({ visibleKeys, containerWidth }: { visibleKeys: readonly string[]; containerWidth: number }) {
+  const widths = resolvedColumnWidths(visibleKeys, containerWidth)
   const col = (key: string) => (
     <col key={key} data-col={key} style={widths[key] ? { width: `${widths[key]}px` } : undefined} />
   )

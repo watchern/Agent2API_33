@@ -118,25 +118,66 @@ fn format_github_not_found(reference: &str, server_error: Option<&str>) -> Strin
     }
 }
 
-pub(super) async fn fetch_github_commit(repository: &str, reference: &str) -> Result<String, String> {
+pub(super) enum CommitFetchError {
+    NotFound(String),
+    Other(String),
+}
+
+impl CommitFetchError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::NotFound(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+pub(super) async fn fetch_github_commit(repository: &str, reference: &str, force_live: bool) -> Result<String, String> {
+    fetch_github_commit_classified(repository, reference, force_live)
+        .await
+        .map_err(CommitFetchError::into_message)
+}
+
+pub(super) async fn fetch_github_commit_classified(
+    repository: &str,
+    reference: &str,
+    force_live: bool,
+) -> Result<String, CommitFetchError> {
     if reference.len() == 40 && reference.bytes().all(|ch| ch.is_ascii_hexdigit()) {
         return Ok(reference.to_ascii_lowercase());
     }
     let mut endpoint = url::Url::parse(&format!("https://api.github.com/repos/{repository}/commits"))
-        .map_err(|_| "GitHub 仓库地址无效")?;
+        .map_err(|_| CommitFetchError::Other("GitHub 仓库地址无效".into()))?;
     if reference.is_empty() {
         endpoint.query_pairs_mut().append_pair("per_page", "1");
     } else {
-        endpoint.path_segments_mut().map_err(|_| "GitHub 版本地址无效")?.push(reference);
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| CommitFetchError::Other("GitHub 版本地址无效".into()))?
+            .push(reference);
     }
-    let bytes = match super::download::github_metadata(endpoint.as_str(), 4 * 1024 * 1024).await {
+    let outcome = if force_live {
+        super::download::github_metadata_live(endpoint.as_str(), 4 * 1024 * 1024).await
+    } else {
+        match super::download::github_metadata(endpoint.as_str(), 4 * 1024 * 1024).await {
+            Ok(bytes) => Ok(bytes),
+            // 静态 CDN 尚未收录冷门或新仓库时，回退一次实时接口并自动回填 CDN。
+            Err(super::download::FetchError::NotFound(_)) => {
+                super::download::github_metadata_live(endpoint.as_str(), 4 * 1024 * 1024).await
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let bytes = match outcome {
         Ok(bytes) => bytes,
         Err(super::download::FetchError::NotFound(server_error)) => {
-            return Err(format_github_not_found(reference, server_error.as_deref()));
+            return Err(CommitFetchError::NotFound(format_github_not_found(
+                reference,
+                server_error.as_deref(),
+            )));
         }
-        Err(super::download::FetchError::Other(error)) => return Err(error),
+        Err(super::download::FetchError::Other(error)) => return Err(CommitFetchError::Other(error)),
     };
-    parse_github_commit_sha(&bytes, reference)
+    parse_github_commit_sha(&bytes, reference).map_err(CommitFetchError::Other)
 }
 
 fn github_commit_fallback(
@@ -162,7 +203,7 @@ async fn resolve_github_commit(
         return Ok((reference.to_ascii_lowercase(), true));
     }
     super::operations::stage("package", "正在解析 GitHub 插件提交");
-    match fetch_github_commit(repository, reference).await {
+    match fetch_github_commit(repository, reference, !allow_catalog_fallback).await {
         Ok(commit) => Ok((commit, true)),
         Err(error) => {
             let fallback = allow_catalog_fallback
