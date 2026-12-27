@@ -150,9 +150,7 @@ fn main() -> ExitCode {
     // 崩溃现场（issue #463）：`panic = "abort"` 下进程会无声秒退，
     // 这条钩子让 panic 位置先落进日志再 abort。必须排在所有子命令分支之前。
     agent2api_server::server::crash_report::install();
-    if std::env::args_os().nth(1).is_some_and(|arg| {
-        arg == agent2api_server::server::core::plugin_host::ANTIGRAVITY_MCP_BRIDGE_ARG
-    }) {
+    if agent2api_server::server::core::plugin_host::should_run_antigravity_mcp_bridge() {
         return agent2api_server::server::core::plugin_host::run_antigravity_mcp_bridge();
     }
     if std::env::args_os().nth(1).is_some_and(|arg| {
@@ -346,6 +344,7 @@ fn start_gateway(
     agent2api_server::server::access::load_refresh_tokens();
     agent2api_server::server::access::load_access_tokens();
     agent2api_server::server::access::load_ip_blacklist();
+    agent2api_server::server::access::load_ip_whitelist();
     // env 预置的管理员同步进库（明文在此前已转哈希，库里只存哈希）
     agent2api_server::server::access::sync_env_admin_to_store();
 
