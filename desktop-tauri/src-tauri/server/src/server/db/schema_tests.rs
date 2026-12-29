@@ -890,3 +890,17 @@ fn v61_upstream_debug_traffic_capture_mode_and_error_attempts() {
     v53_upgrade_debug_traffic_error_attempts(&conn).unwrap();
     v53_upgrade_debug_traffic_error_attempts(&conn).unwrap();
 }
+
+/// 上游 v3.7.8 新增的 `panelSafeEntry` 以及前序安全/指纹固定键必须登记进 fork 的
+/// `RESERVED_KV_KEYS`，否则保存网关配置时会被当作过期键清理，导致安全入口等状态丢失。
+#[test]
+fn reserved_keys_include_upstream_panel_safety_and_fingerprint_keys() {
+    for key in [
+        "modelFingerprintRecords",
+        "panelIpBlacklist",
+        "panelIpWhitelist",
+        "panelSafeEntry",
+    ] {
+        assert!(is_reserved(key), "固定键 {key} 应登记在 RESERVED_KV_KEYS 中");
+    }
+}
