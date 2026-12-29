@@ -434,7 +434,7 @@ pub fn is_reserved(key: &str) -> bool {
 /// 挂到新号 v60，保证旧库与新库都能执行到。
 /// ── 上游 v3.7.8 新增 v53（debug_traffic 补 capture_mode / error_attempts）──
 /// 该号与本 fork 原 v53（ensure_upstream_v39_v42）撞号；上游迁移自带
-/// pragma_table_info 守门、幂等，挂到新号 v61，保证旧库与新库都能执行到。
+/// pragma_table_info 守门、幂等，挂到新号 v61，保证旧库与新库都能执行到；新库从 v1 逐号升级，旧库（user_version >= 60）直接执行 v61 补齐两列。
 pub const SCHEMA_VERSION: i64 = 61;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
