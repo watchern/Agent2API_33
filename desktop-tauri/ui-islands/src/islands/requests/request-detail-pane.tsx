@@ -85,6 +85,14 @@ export type RequestRow = {
   privacyHits?: PrivacyHit[]
   route?: unknown
   isTest?: boolean
+  phase?: string
+  phaseElapsedMs?: number | null
+  phaseStartedAt?: number | null
+  queueKind?: string
+  queuePosition?: number | null
+  queueTotal?: number | null
+  queueWaitMs?: number | null
+  queueReason?: string
   client?: string
   clientLabel?: string
   clientEvidence?: ClientEvidence
@@ -444,6 +452,7 @@ export function RequestRoutePane({ row }: { row: RequestRow & { route: RouteDeci
 function localRootKindLabel(kind?: string): string {
   switch (kind) {
     case 'desktop': return t('桌面版')
+    case 'desktop_isolated': return t('多开窗口')
     case 'insiders': return t('Insiders 版')
     case 'cli': return 'CLI (agy)'
     case 't3_acp': return 'T3 Code ACP'
@@ -597,10 +606,17 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
     : speedInfo
       ? speedDetailHint(speedInfo, fmtDuration, fmtTokens)
       : ''
+  const queueWaitMs = Number(
+    row.queueWaitMs ?? (isPlainObject(row.route) ? row.route.localQueueWaitMs : 0),
+  ) || 0
+  const queueText = queueWaitMs > 0 ? t('排队 {time}', { time: fmtDurationCompact(queueWaitMs) }) : ''
   const durMain = running ? fmtElapsed(row.ts) : fmtDurationCompact(row.durationMs)
   const durSub = running
-    ? t('进行中')
+    ? (row.phase === 'queued' && row.queueKind === 'local' && Number(row.queuePosition) > 0
+        ? t('排队中 · 第{pos}位', { pos: Math.floor(Number(row.queuePosition)) })
+        : t('进行中'))
     : [
+        queueText,
         firstResp !== '—' ? t('首响 {time}', { time: firstResp }) : '',
         speed,
       ].filter(Boolean).join(' · ')
