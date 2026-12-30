@@ -20,6 +20,7 @@ type Bridge = {
   restoreClientAgentClient?: (payload: Record<string, unknown>) => Promise<AgentPayload>
   importClientAgentClient?: (payload: Record<string, unknown>) => Promise<AgentPayload>
   pickAgentConfigFile?: (defaultPath?: string) => Promise<{ canceled?: boolean; unsupported?: boolean; path?: string }>
+  pickFolder?: (defaultDir?: string | null) => Promise<{ canceled?: boolean; unsupported?: boolean; path?: string }>
 }
 
 const SNAPSHOT_CACHE_KEY_SERVER = 'wb-agent-panel-snapshot-v1'
@@ -269,6 +270,12 @@ export async function pickConfigFile(defaultPath?: string) {
   return await picker(defaultPath)
 }
 
+export async function pickFolder(defaultPath?: string) {
+  const picker = host().workbuddyDesktop?.pickFolder
+  if (!picker) return { canceled: true, unsupported: true }
+  return await picker(defaultPath ?? null)
+}
+
 async function mutation(clientId: string, call: (scope: AgentScope) => Promise<AgentPayload>): Promise<AgentPayload> {
   if (state.busy) throw new Error(t('另一项配置操作尚未完成'))
   const scope = state.scope
@@ -298,10 +305,15 @@ export async function removeConfiguration(client: AgentClient, profile: AgentPro
     liveId: profile.liveId || '', revision: client.revision, nativeRevision: client.nativeRevision, configPath: client.configPath }))
 }
 
-export async function savePath(client: AgentClient, configPath: string): Promise<void> {
+export async function savePath(client: AgentClient, configPath: string, installDir?: string): Promise<void> {
   const call = activeBridge().saveAgentProfiles
   if (!call) throw new Error(t('当前环境不支持保存'))
-  await mutation(client.id, () => call({ clientId: client.id, action: 'path', configPath }))
+  await mutation(client.id, () => call({
+    clientId: client.id,
+    action: 'path',
+    configPath,
+    ...(installDir !== undefined ? { installDir } : {}),
+  }))
 }
 
 export async function importFromClient(client: AgentClient): Promise<void> {
@@ -317,6 +329,7 @@ export type PreviewOptions = {
   includeUnchanged?: boolean
   parseProfile?: boolean
   sourceOverrides?: AgentSourceOverride[]
+  syncCatalog?: boolean
 }
 
 export async function requestPreview(
@@ -338,6 +351,7 @@ export async function requestPreview(
     ...(options?.includeUnchanged ? { includeUnchanged: true } : {}),
     ...(options?.parseProfile ? { parseProfile: true } : {}),
     ...(options?.sourceOverrides?.length ? { sourceOverrides: options.sourceOverrides } : {}),
+    ...(options?.syncCatalog ? { syncCatalog: true } : {}),
   })
 }
 
@@ -347,7 +361,8 @@ export async function applyProfile(
   operation: AgentOperation,
   preview: AgentPreview,
   creating = false,
-  sourceOverrides?: AgentSourceOverride[]
+  sourceOverrides?: AgentSourceOverride[],
+  syncCatalog = false
 ): Promise<void> {
   const call = activeBridge().applyAgentProfile
   if (!call) throw new Error(t('当前环境不支持应用'))
@@ -360,6 +375,7 @@ export async function applyProfile(
     ...(direct ? { profile, nativeRevision: client.nativeRevision } : {}),
     ...(operation.startsWith('config-') ? { revision: client.revision, liveId: profile.liveId || '', configPath: client.configPath } : {}),
     ...(sourceOverrides?.length ? { sourceOverrides } : {}),
+    ...(syncCatalog ? { syncCatalog: true } : {}),
   }))
   if (!result.applied?.verified) throw new Error(t('客户端配置写入后未通过校验'))
   if (operation === 'config-delete') { toast(t('配置已删除，客户端文件已同步更新')); return }

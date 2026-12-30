@@ -11,6 +11,7 @@ import { ChatView } from './views/ChatView'
 import { CheckinView } from './views/CheckinView'
 import { DashboardView } from './views/DashboardView'
 import { KeyEditorSheet, ModelMappingSheet, ModelTestSheet } from './views/ForwardingSheets'
+import { MobileBatchFingerprintSheet } from './views/MobileBatchFingerprintSheet'
 import { KeysView } from './views/KeysView'
 import { ModelsView } from './views/ModelsView'
 import { NavCustomizerSheet } from './views/NavCustomizerSheet'
@@ -25,6 +26,7 @@ import {
 } from './views/SettingsSheets'
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
+import { PluginUpdatesSheet } from './views/PluginUpdatesSheet'
 import { PricingSheet } from './views/PricingSheet'
 import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
@@ -52,7 +54,9 @@ function ActiveSheetHost() {
         />
       )
     case 'model-test':
-      return <ModelTestSheet model={sheet.model} onClose={close} />
+      return <ModelTestSheet model={sheet.model} initialMode={sheet.initialMode} onClose={close} />
+    case 'model-batch-fingerprint':
+      return <MobileBatchFingerprintSheet models={sheet.models} onClose={close} />
     case 'model-mappings':
       return <ModelMappingSheet onClose={close} />
     case 'key-editor':
@@ -71,6 +75,8 @@ function ActiveSheetHost() {
       return <NotificationSheet onClose={close} />
     case 'oauth':
       return <OauthSheet onClose={close} />
+    case 'plugin-updates':
+      return <PluginUpdatesSheet onClose={close} />
     case 'pricing':
       return (
         <PricingSheet

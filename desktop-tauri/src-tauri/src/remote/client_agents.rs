@@ -398,7 +398,12 @@ pub async fn handle(
                 };
                 let action = text(&payload, "action");
                 if action == "path" {
-                    agents::paths::save_override(def, text(&payload, "configPath"))?;
+                    let install_dir = payload.get("installDir").map(|_| text(&payload, "installDir"));
+                    agents::paths::save_override_with_install_dir(
+                        def,
+                        text(&payload, "configPath"),
+                        install_dir,
+                    )?;
                     return Ok(agents::snapshot_with_context(&ctx, backend, false));
                 }
                 if action == "config-save" {
@@ -493,7 +498,11 @@ pub async fn handle(
                         return agents::apply::restore_preview(def, &path, action == "disconnect");
                     }
                     let mut selected = selected_profile(backend, def, &payload, true)?;
-                    agents::catalog::sync_profile_models(def, Some(&path), &mut selected, None, true, &remote_models);
+                    let sync_all = payload
+                        .get("syncCatalog")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    agents::catalog::sync_profile_models(def, Some(&path), &mut selected, None, sync_all, &remote_models);
                     let allowed_ids = catalog_ids(&remote_models);
                     agents::catalog::validate_profile_against_ids(&selected, &allowed_ids)?;
                     agents::preview::create(
@@ -540,7 +549,11 @@ pub async fn handle(
                         agents::native::apply(def, &path, &payload, 0)
                     } else {
                         let mut selected = selected_profile(backend, def, &payload, false)?;
-                        agents::catalog::sync_profile_models(def, Some(&path), &mut selected, None, true, &remote_models);
+                        let sync_all = payload
+                            .get("syncCatalog")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        agents::catalog::sync_profile_models(def, Some(&path), &mut selected, None, sync_all, &remote_models);
                         let allowed_ids = catalog_ids(&remote_models);
                         agents::catalog::validate_profile_against_ids(&selected, &allowed_ids)?;
                         agents::apply::apply(

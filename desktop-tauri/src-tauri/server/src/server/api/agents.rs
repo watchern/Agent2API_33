@@ -119,7 +119,12 @@ pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Res
         let def = definition(&payload)?;
         // 路径偏好不改变客户端自身的配置加载位置。
         if text(&payload, "action") == "path" {
-            agents::paths::save_override(def, text(&payload, "configPath"))?;
+            let install_dir = payload.get("installDir").map(|_| text(&payload, "installDir"));
+            agents::paths::save_override_with_install_dir(
+                def,
+                text(&payload, "configPath"),
+                install_dir,
+            )?;
             return Ok(agents::snapshot(state.port));
         }
         if text(&payload, "action") == "config-save" {
@@ -246,7 +251,11 @@ pub async fn preview_profile(State(state): State<ServerState>, body: Bytes) -> R
             return agents::apply::restore_preview(def, &path, action == "disconnect");
         }
         let mut profile = selected_profile(def, &payload, true)?;
-        agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, true)?;
+        let sync_all = payload
+            .get("syncCatalog")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, sync_all)?;
         agents::catalog::validate_profile(state.store(), &profile)?;
         agents::preview::create(def, &path, &profile, &operation(def, &payload)?, state.port)
     })
@@ -267,7 +276,11 @@ pub async fn apply_profile(State(state): State<ServerState>, body: Bytes) -> Res
             agents::native::apply(def, &path, &payload, state.port)?
         } else {
             let mut profile = selected_profile(def, &payload, false)?;
-            agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, true)?;
+            let sync_all = payload
+                .get("syncCatalog")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, sync_all)?;
             agents::catalog::validate_profile(state.store(), &profile)?;
             agents::apply::apply(def, &path, &profile, &operation(def, &payload)?, text(&payload, "token"), state.port)?
         };
