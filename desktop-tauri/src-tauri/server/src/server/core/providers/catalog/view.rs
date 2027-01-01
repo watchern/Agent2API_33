@@ -158,13 +158,9 @@ fn provider_prefixed_items(
             return;
         }
         let suffixed_id = format!("{raw_id}/{suffix}");
-        let legacy_prefixed_id = format!("{suffix}/{raw_id}");
-        let id_suffixed = format!("{raw_id}/{provider}");
-        let id_prefixed = format!("{provider}/{raw_id}");
-        if !key_scope::allows_model_equivalents(
-            scope,
-            &[&suffixed_id, &legacy_prefixed_id, &id_suffixed, &id_prefixed, &raw_id],
-        ) {
+        let equivalents = key_scope::provider_model_equivalents(&suffixed_id, provider, &raw_id);
+        let equivalent_refs: Vec<&str> = equivalents.iter().map(String::as_str).collect();
+        if !key_scope::allows_model_equivalents(scope, &equivalent_refs) {
             return;
         }
         if !claimed.insert(suffixed_id.to_lowercase()) {
@@ -340,11 +336,18 @@ pub fn advertised_manifest_contains(store: &AccountStore, model: &str) -> bool {
     if snapshot.models.iter().any(|id| id.eq_ignore_ascii_case(model)) {
         return true;
     }
-    // 兼容英文提供商标识后缀与旧版前缀（例如 `xxx/raccoon`、`小浣熊/xxx` 均对应目录里广告的 `xxx/小浣熊`）
+    // 兼容英文提供商标识后缀、旧版前缀与 Hermes 无空格前缀（例如 `xxx/raccoon`、`小浣熊/xxx`、`WorkBuddy-国内版/xxx`）
     if let Some((target_provider, inner_model)) = split_provider_prefixed_model(model) {
         let label = super::super::label_of(&target_provider);
-        let canonical = format!("{inner_model}/{}", label.trim());
-        if snapshot.models.iter().any(|id| id.eq_ignore_ascii_case(&canonical)) {
+        let label_trimmed = label.trim();
+        let canonical = (!label_trimmed.is_empty()).then(|| format!("{inner_model}/{label_trimmed}"));
+        let canonical_id = format!("{inner_model}/{target_provider}");
+        if snapshot.models.iter().any(|id| {
+            canonical
+                .as_deref()
+                .is_some_and(|name| id.eq_ignore_ascii_case(name))
+                || id.eq_ignore_ascii_case(&canonical_id)
+        }) {
             return true;
         }
     }
